@@ -1862,6 +1862,12 @@ void herojr_state::herojr(machine_config &config)
 	RAM(config, m_ram).set_default_size("2K").set_extra_options("16K");
 
 	MC146818(config, m_rtc, 32.768_kHz_XTAL);
+	// The v1.6 ROM programs register B to $0C | DSE (binary data mode, 12-hour)
+	// at every boot ($ED86; hero-jr-rtc-spec.md §2.2) and never rewrites the
+	// time when it does. MAME seeds host time in the chip's current mode, so seed
+	// it in the mode the ROM uses; a BCD seed reads back as out-of-range binary
+	// values (#52).
+	m_rtc->set_binary(true);
 	// SQW pin → U211D → U214 CA1 (rtc_sqw_w). IRQ* pin (U213-19) →
 	// R209 pull-up → U222 sleep-latch wake input (rtc_irq_w): on this
 	// board the RTC interrupt is a power/wake control, never a CPU
