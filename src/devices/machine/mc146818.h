@@ -35,6 +35,7 @@ public:
 	void set_century_index(int century_index) { assert(!century_count_enabled()); m_century_index = century_index; }
 
 	void set_binary(bool binary) { m_binary = binary; }
+	void set_persist_calendar(bool persist) { m_persist_calendar = persist; }
 	void set_24hrs(bool hour) { m_hour = hour; }
 	void set_epoch(int epoch) { m_epoch = epoch; }
 
@@ -144,6 +145,8 @@ protected:
 	void update_timer();
 	void update_periodic_timer();
 	virtual int get_timer_bypass() const;
+	void advance_day();
+	void advance_calendar(u64 seconds);
 	int get_seconds() const;
 	void set_seconds(int seconds);
 	int get_minutes() const;
@@ -176,6 +179,8 @@ protected:
 	devcb_write_line m_write_sqw;
 	int m_century_index, m_epoch;
 	bool m_binary, m_hour;
+	bool m_persist_calendar = false;
+	bool m_calendar_restored = false;
 	bool m_sqw_state;
 	unsigned m_tuc; // update cycle time
 };

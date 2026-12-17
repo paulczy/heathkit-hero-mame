@@ -1952,6 +1952,8 @@ void herojr_state::herojr(machine_config &config)
 	// it in the mode the ROM uses; a BCD seed reads back as out-of-range binary
 	// values (#52).
 	m_rtc->set_binary(true);
+	// U213 runs from Vca even with Vcc off (JR-TM p. 17).
+	m_rtc->set_persist_calendar(true);
 	// SQW pin → U211D → U214 CA1 (rtc_sqw_w). IRQ* pin (U213-19) →
 	// R209 pull-up → U222 sleep-latch wake input (rtc_irq_w): on this
 	// board the RTC interrupt is a power/wake control, never a CPU

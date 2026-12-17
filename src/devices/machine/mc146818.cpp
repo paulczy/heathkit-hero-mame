@@ -15,6 +15,9 @@
 #include "mc146818.h"
 
 #include "coreutil.h"
+#include "multibyte.h"
+
+#include <ctime>
 
 //#define VERBOSE 1
 #include "logmacro.h"
@@ -137,6 +140,52 @@ TIMER_CALLBACK_MEMBER(mc146818_device::clock_tick)
 	}
 }
 
+void mc146818_device::advance_day()
+{
+	set_dayofweek(get_dayofweek() < 7 ? get_dayofweek() + 1 : 1);
+
+	// The datasheet specifies months 1-12 but no invalid-value rollover.
+	// Leave an invalid date visible for software to correct.
+	int const month = get_month();
+	if (m_persist_calendar && (month < 1 || month > 12))
+		return;
+
+	if (get_dayofmonth() < gregorian_days_in_month(month, get_year() + 2000))
+		set_dayofmonth(get_dayofmonth() + 1);
+	else
+	{
+		set_dayofmonth(1);
+		if (month < 12)
+			set_month(month + 1);
+		else
+		{
+			set_month(1);
+			if (get_year() < 99)
+				set_year(get_year() + 1);
+			else
+			{
+				set_year(0);
+				if (century_count_enabled())
+					set_century((get_century() + 1) % 100);
+			}
+		}
+	}
+}
+
+// Count elapsed whole seconds without replaying interrupts while powered off.
+void mc146818_device::advance_calendar(u64 seconds)
+{
+	if (!seconds || (m_data[REG_B] & REG_B_SET) || get_timer_bypass() == 22)
+		return;
+
+	seconds += get_hours() * 3600 + get_minutes() * 60 + get_seconds();
+	set_seconds(seconds % 60);
+	set_minutes(seconds / 60 % 60);
+	set_hours(seconds / 3600 % 24);
+	for (u64 days = seconds / 86400; days; --days)
+		advance_day();
+}
+
 TIMER_CALLBACK_MEMBER(mc146818_device::time_tick)
 {
 	if (!param)
@@ -169,50 +218,7 @@ TIMER_CALLBACK_MEMBER(mc146818_device::time_tick)
 				{
 					set_hours(0);
 
-					int dayofweek = get_dayofweek() + 1;
-					if (dayofweek <= 7)
-					{
-						set_dayofweek(dayofweek);
-					}
-					else
-					{
-						set_dayofweek(1);
-					}
-
-					int dayofmonth = get_dayofmonth() + 1;
-					if (dayofmonth <= gregorian_days_in_month(get_month(), get_year() + 2000))
-					{
-						set_dayofmonth(dayofmonth);
-					}
-					else
-					{
-						set_dayofmonth(1);
-
-						int month = get_month() + 1;
-						if (month <= 12)
-						{
-							set_month(month);
-						}
-						else
-						{
-							set_month(1);
-
-							int year = get_year() + 1;
-							if (year <= 99)
-							{
-								set_year(year);
-							}
-							else
-							{
-								set_year(0);
-
-								if (century_count_enabled())
-								{
-									set_century((get_century() + 1) % 100);
-								}
-							}
-						}
-					}
+					advance_day();
 				}
 			}
 		}
@@ -247,6 +253,8 @@ TIMER_CALLBACK_MEMBER(mc146818_device::time_tick)
 
 void mc146818_device::nvram_default()
 {
+	m_calendar_restored = false;
+
 	// populate from a memory region if present
 	if (m_region.found())
 	{
@@ -285,6 +293,22 @@ bool mc146818_device::nvram_read(util::read_stream &file)
 	if (err || (actual != size))
 		return false;
 
+	if (m_persist_calendar)
+	{
+		// Older register-only files have no timestamp. Keep their calendar
+		// without guessing how long the machine was off.
+		m_calendar_restored = true;
+		u8 stamp[8];
+		auto const [error, count] = read(file, stamp, sizeof(stamp));
+		if (!error && count == sizeof(stamp))
+		{
+			u64 const saved = get_u64le(stamp);
+			std::time_t const now = std::time(nullptr);
+			if (now > 0 && saved && saved < u64(now))
+				advance_calendar(u64(now) - saved);
+		}
+	}
+
 	m_data[REG_D] |= REG_D_VRT;
 
 	update_timer();
@@ -303,7 +327,14 @@ bool mc146818_device::nvram_write(util::write_stream &file)
 {
 	size_t const size = data_size();
 	auto const [err, actual] = write(file, &m_data[0], size);
-	return !err;
+	if (err || !m_persist_calendar)
+		return !err;
+
+	// Append Unix seconds outside the CPU-visible register image.
+	u8 stamp[8];
+	put_u64le(stamp, std::time(nullptr));
+	auto const [error, count] = write(file, stamp, sizeof(stamp));
+	return actual == size && !error && count == sizeof(stamp);
 }
 
 
@@ -465,6 +496,13 @@ void mc146818_device::rtc_clock_updated(int year, int month, int day, int day_of
 //  logerror("mc146818_set_base_datetime %02d/%02d/%02d %02d:%02d:%02d\n",
 //          year, month, day,
 //          hour, minute, second);
+
+	// running_machine seeds the host clock immediately after nvram_load.
+	if (m_calendar_restored)
+	{
+		m_calendar_restored = false;
+		return;
+	}
 
 	set_seconds(second);
 	set_minutes(minute);
