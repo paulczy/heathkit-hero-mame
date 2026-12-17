@@ -30,6 +30,81 @@
 #include <algorithm>
 #include <cstring>
 #include <utility>
+#include <vector>
+
+
+// Main RAM retention through the U203-U205 supply jumpers J202/J204/J206.
+//
+// JR-TM printed p. 17 / PDF p. 19 (retention: printed pp. 24 and 27 / PDF
+// pp. 26 and 29; JR-MAP "Memory Socket Notes"): with SW1 ON, RAM keeps its
+// contents through sleep and power-down only when the supply jumpers are
+// installed for retention; otherwise it is lost when the switching regulator
+// drops out. The Owner's Guide tells users to leave SW1 ON "to maintain memory
+// and the clock".
+//
+// Emulator model, "saved at exit": MAME holds no power between runs, so this
+// device stands in for the retained supply through MAME's own NVRAM path, as
+// the MC146818 does for U213. With the jumpers installed, a clean machine exit
+// writes the RAM image, and the next start restores it before the CPU's first
+// instruction. Without them nothing is written (MAME removes an empty NVRAM
+// file, so an image from an earlier jumpered run cannot come back), and RAM
+// keeps the ram_device power-on fill. A killed MAME saves nothing, like the
+// RTC. The setting is the RAM_JUMPERS configuration input, read when NVRAM is
+// loaded (after the cfg file) and when it is saved.
+class herojr_ram_retention_device : public device_t, public device_nvram_interface
+{
+public:
+	herojr_ram_retention_device(const machine_config &mconfig, const char *tag, device_t *owner, u32 clock = 0);
+
+	template <typename T> herojr_ram_retention_device &set_ram(T &&tag) { m_ram.set_tag(std::forward<T>(tag)); return *this; }
+
+protected:
+	virtual void device_start() override ATTR_COLD { }
+
+	virtual void nvram_default() override { }
+	virtual bool nvram_read(util::read_stream &file) override;
+	virtual bool nvram_write(util::write_stream &file) override;
+
+private:
+	bool jumpers_installed() const { return BIT(m_jumpers->read(), 0); }
+
+	required_device<ram_device> m_ram;
+	required_ioport m_jumpers;
+};
+
+DEFINE_DEVICE_TYPE(HEROJR_RAM_RETENTION, herojr_ram_retention_device, "herojr_ram_retention", "HERO Jr RAM retention jumpers")
+
+herojr_ram_retention_device::herojr_ram_retention_device(const machine_config &mconfig, const char *tag, device_t *owner, u32 clock)
+	: device_t(mconfig, HEROJR_RAM_RETENTION, tag, owner, clock)
+	, device_nvram_interface(mconfig, *this)
+	, m_ram(*this, finder_base::DUMMY_TAG)
+	, m_jumpers(*this, "^RAM_JUMPERS")
+{
+}
+
+bool herojr_ram_retention_device::nvram_read(util::read_stream &file)
+{
+	if (!jumpers_installed())
+		return true; // not retained: RAM keeps its power-on fill
+
+	// Restore only a whole image of the populated RAM. The extra byte detects
+	// an image saved with a different -ramsize, which this RAM never held.
+	std::vector<u8> image(m_ram->size() + 1);
+	auto const [err, actual] = read(file, image.data(), image.size());
+	if (err || actual != m_ram->size())
+		return false; // MAME logs the error; RAM keeps its power-on fill
+	std::copy_n(image.begin(), m_ram->size(), m_ram->pointer());
+	return true;
+}
+
+bool herojr_ram_retention_device::nvram_write(util::write_stream &file)
+{
+	if (!jumpers_installed())
+		return true; // nothing written, so MAME removes the file
+
+	auto const [err, actual] = write(file, m_ram->pointer(), m_ram->size());
+	return !err && actual == m_ram->size();
+}
 
 
 namespace {
@@ -654,6 +729,8 @@ void herojr_state::reset_interface_state()
 // JR-MAP "Retained during sleep" supply jumpering (stock J202 D-E, expanded
 // J202/J204 A-B + D-E) — the firmware's own sleep markers $0085/$0086 are
 // read back at $A0C1 on wake, so Heath's sleep feature presumes retention.
+// (RAM_JUMPERS "Not installed" applies between MAME runs only; in-session
+// sleep still keeps RAM.)
 // The CPU is held via INPUT_LINE_RESET (suspend-in-reset), which is also
 // the physical wake shape: "After the CPU comes out of the sleep mode, it
 // goes to the high end of memory (ROM)" — no resumed execution context.
@@ -1835,6 +1912,12 @@ static INPUT_PORTS_START(herojr)
 	PORT_CONFSETTING(0x04, "600")
 	PORT_CONFSETTING(0x05, "300")
 	PORT_CONFSETTING(0x06, "150")
+
+	// J202/J204/J206 supply jumpers (see herojr_ram_retention_device).
+	PORT_START("RAM_JUMPERS")
+	PORT_CONFNAME(0x01, 0x01, "RAM retention jumpers (J202/J204/J206)")
+	PORT_CONFSETTING(0x01, "Installed")
+	PORT_CONFSETTING(0x00, "Not installed")
 INPUT_PORTS_END
 
 static DEVICE_INPUT_DEFAULTS_START(herojr_rs232)
@@ -1860,6 +1943,7 @@ void herojr_state::herojr(machine_config &config)
 	// The manual-implied maximum (8K in U203/U204/U205 = "24K") is reserved
 	// for an explicit user decision before it becomes an option here.
 	RAM(config, m_ram).set_default_size("2K").set_extra_options("16K");
+	HEROJR_RAM_RETENTION(config, "ram_retention").set_ram(m_ram);
 
 	MC146818(config, m_rtc, 32.768_kHz_XTAL);
 	// The v1.6 ROM programs register B to $0C | DSE (binary data mode, 12-hour)

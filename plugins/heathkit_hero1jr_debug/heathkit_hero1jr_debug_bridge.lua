@@ -441,7 +441,8 @@ local supported_commands = {
   "release_key",
   "set_sleep_norm",
   "initialize_herojr_warm_context",
-  "reset_machine"
+  "reset_machine",
+  "exit_machine"
 }
 
 local register_names = {
@@ -2024,10 +2025,20 @@ local function initialize_herojr_retained_ram_context(t)
   write_u8(0x0678, 0x01)
 end
 
+-- Set once initialize_herojr_warm_context has seeded this run's RTC and RAM.
+local warm_context_seeded = false
+
 local function initialize_herojr_warm_context(params)
   if system_name() ~= "herojr" then
     error("initialize_herojr_warm_context is HERO Jr only")
   end
+
+  -- The seed below is the bridge's, not the robot's: it writes the RTC clock,
+  -- the warm mark $0E and retained RAM. It must never reach the retained
+  -- store (#54), so this MAME run stops saving NVRAM before anything is
+  -- written; MAME reads the option at exit (running_machine::run).
+  manager.machine.options.entries["nvram_save"]:value(false)
+  warm_context_seeded = true
 
   local t = parse_warm_context_time(params or {})
   local dst = params and params.dst
@@ -2242,7 +2253,24 @@ local handlers = {
   release_key = release_key,
   set_sleep_norm = set_sleep_norm,
   initialize_herojr_warm_context = initialize_herojr_warm_context,
-  reset_machine = reset_machine
+  reset_machine = reset_machine,
+  -- End MAME through its normal shutdown (running_machine::schedule_exit, the
+  -- path the UI's own exit takes). The machine loop finishes, MAME saves
+  -- every NVRAM device itself (the HERO Jr MC146818's retained registers
+  -- included) and the process exits 0. A debugger stop does not block it:
+  -- the debugger wait loop resumes on a scheduled exit. The response goes
+  -- out first; the machine-stop notifier then closes this client.
+  -- The result says whether MAME will save NVRAM at this exit: never after
+  -- the warm-context seed ran in this run.
+  exit_machine = function()
+    trace("exit_machine request pc=" .. trace_address(get_register("pc")))
+    local result = {
+      nvramSave = manager.machine.options.entries["nvram_save"]:value() == true,
+      warmContextSeeded = warm_context_seeded
+    }
+    manager.machine:exit()
+    return result
+  end
 }
 
 -- Every response carries the emulated-time stamp of the moment it was
