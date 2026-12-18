@@ -1550,8 +1550,7 @@ void herojr_state::u215_speech_power_w(u8 data)
 		// CRB bit 2 selects DDRB; the ROM's only DDR write is the boot
 		// direction byte $EB81 = $2F (PB0-3,5 outputs; PB4,6,7 inputs).
 		// Real init therefore leaves the port B OUTPUT register at $00 —
-		// PB0 clear, speech power off — and the firmware powers the
-		// SC-01 per utterance through its $EF6F helper.
+		// PB0 clear, speaker amplifier off.
 		m_u215_ddr_b = data;
 		apply_u215_port_b_lines(previous_driven);
 		return;
@@ -1578,7 +1577,10 @@ void herojr_state::apply_u215_port_b_lines(u8 previous_driven)
 	m_port_outputs[1] = m_u215_port_b;
 	m_u215_port_b_output = driven;
 	m_u215_ddr_b_output = m_u215_ddr_b;
-	m_speech_power_state = BIT(driven, 1) ? 1 : 0;
+	// Heathkit 595-3271 sheet 3 C3-C7/E7-E8: U215 pin 10 (PB0) drives
+	// R227 and Q204/Q205 for U224. JR-TM p. 27 mislabels pin 10 as D1.
+	// PB1 (pin 11) goes to P201-20 SENSE ENABLE (B10).
+	m_speech_power_state = BIT(driven, 0) ? 1 : 0;
 	m_speech_power = m_speech_power_state;
 	if (BIT(driven, 3) != BIT(previous_driven, 3))
 		start_adc_conversion();
@@ -1592,11 +1594,7 @@ void herojr_state::apply_u215_port_b_lines(u8 previous_driven)
 	// as re-adjudicated 2026-07-02.
 	if (BIT(previous_driven, 5) && !BIT(driven, 5))
 		clock_adc_bit();
-	// $D841 D1 switches Q204/Q205 — the AUDIO rail only. R226 maintains
-	// power to U223 itself when they are off and D203 isolates that
-	// maintenance voltage from the amplifier (JR-TM p27), so toggling D1
-	// mutes/unmutes the speaker (update_speech_power gain) and never
-	// resets or stalls the synthesizer's handshake.
+	// D203 isolates U223's R226 supply from the switched amplifier rail.
 	update_speech_power();
 }
 
@@ -1677,7 +1675,7 @@ void herojr_state::rs232_w(offs_t offset, u8 data)
 void herojr_state::speech_request_w(int state)
 {
 	// U223's A/R line drives CA1 directly and operates regardless of the
-	// $D841 D1 rail switch: R226 maintains power to the CMOS SC-01 when
+	// $D841 D0 rail switch: R226 maintains power to the CMOS SC-01 when
 	// Q204/Q205 are off (JR-TM p27), so the handshake runs even while the
 	// audio path is unpowered — the boot's first phrase depends on it.
 	// The 6821 IRQA1 flag sets on the RISING edge only (CRA bit 1 = 1 in
