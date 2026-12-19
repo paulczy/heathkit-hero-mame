@@ -92,6 +92,9 @@ static t_opt optget[] = {
 };
 
 static t_opt optset[] = {
+#ifdef _WIN32
+    {"exclusiveaddruse", opt_set_exclusiveaddruse},
+#endif
     {"keepalive",   opt_set_keepalive},
     {"reuseaddr",   opt_set_reuseaddr},
     {"reuseport",   opt_set_reuseport},

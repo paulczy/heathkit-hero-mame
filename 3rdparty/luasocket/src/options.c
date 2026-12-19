@@ -55,6 +55,13 @@ int opt_meth_getoption(lua_State *L, p_opt opt, p_socket ps)
 }
 
 /*------------------------------------------------------*/
+#ifdef _WIN32
+int opt_set_exclusiveaddruse(lua_State *L, p_socket ps)
+{
+    return opt_setboolean(L, ps, SOL_SOCKET, SO_EXCLUSIVEADDRUSE);
+}
+#endif
+
 /* enables reuse of local address */
 int opt_set_reuseaddr(lua_State *L, p_socket ps)
 {

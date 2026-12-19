@@ -22,21 +22,19 @@ end
 -- (the pure-Lua socket.bind convenience wrapper is intentionally not
 -- vendored). tcp4() is required, not tcp(): the AF_UNSPEC master defers fd
 -- creation to bind time, so setoption before bind would be a silent no-op
--- on an invalid descriptor. reuseaddr is needed for immediate rebind after
--- a MAME-side active close leaves the port in TIME_WAIT (POSIX; G0-06);
--- the win32 tradeoff (SO_REUSEADDR permits a same-user double bind) is
--- accepted because the product serializes sessions and the conformance
--- runner preflights the port.
+-- on an invalid descriptor. POSIX needs reuse for TIME_WAIT. On Windows
+-- prevent another listener from binding the same endpoint, even with reuse.
 local function bind_tcp_server(bind_host, bind_port)
   local server, create_err = socket_core.tcp4()
   if not server then
     error("heathkit_hero1jr_debug: failed to create bridge TCP socket: " .. tostring(create_err), 0)
   end
 
-  local option_ok, option_err = server:setoption("reuseaddr", true)
+  local option = package.config:sub(1, 1) == "\\" and "exclusiveaddruse" or "reuseaddr"
+  local option_ok, option_err = server:setoption(option, true)
   if not option_ok then
     server:close()
-    error("heathkit_hero1jr_debug: failed to set bridge socket reuseaddr: " .. tostring(option_err), 0)
+    error("heathkit_hero1jr_debug: failed to set bridge socket " .. option .. ": " .. tostring(option_err), 0)
   end
 
   local bind_ok, bind_err = server:bind(bind_host, bind_port)
@@ -461,11 +459,7 @@ end
 
 local function system_name()
   local system = manager.machine.system
-  if system and system.name then
-    return system.name
-  end
-
-  return "hero1"
+  return system and system.name
 end
 
 local function system_description()
@@ -478,14 +472,6 @@ local function system_description()
 end
 
 local function output_prefix()
-  if system_name() == "herojr" then
-    return "herojr"
-  end
-
-  return "hero1"
-end
-
-local function profile_name()
   if system_name() == "herojr" then
     return "herojr"
   end
@@ -948,7 +934,7 @@ end
 
 local function hardware_capabilities()
   return {
-    active = profile_name(),
+    active = system_name(),
     hero1 = hero1_hardware_capabilities(),
     herojr = herojr_hardware_capabilities()
   }
@@ -967,8 +953,11 @@ end
 local function get_capabilities()
   return {
     system = system_name(),
-    profile = profile_name(),
+    profile = system_name(),
     systemDescription = system_description(),
+    sessionToken = os.getenv("HEATHKIT_HERO_SESSION_TOKEN"),
+    engineBuild = emu.hero_engine_build and emu.hero_engine_build(),
+    pluginBuild = "hero-bridge-identity1",
     protocolVersion = 1,
     transport = "tcp",
     cpuClockHz = cpu_clock_hz(),
@@ -1468,7 +1457,7 @@ local function get_io_state()
   local state = {
     protocolVersion = 1,
     system = system_name(),
-    profile = profile_name(),
+    profile = system_name(),
     common = build_common_io_state()
   }
 
@@ -1866,7 +1855,7 @@ end
 local function bridge_debug_snapshot()
   local snapshot = {
     system = system_name(),
-    profile = profile_name(),
+    profile = system_name(),
     pc = trace_address(get_register("pc")),
     debugger_state = manager.machine.debugger and manager.machine.debugger.execution_state or "unknown",
     active_breakpoints = snapshot_address_map(breakpoints_by_addr),
