@@ -1646,9 +1646,13 @@ u8 herojr_state::rs232_r(offs_t offset)
 	if (BIT(offset, 0))
 		return m_acia->data_r();
 
-	m_rs232_status = m_acia->status_r();
-	m_rs232_status_output = m_rs232_status;
-	return m_rs232_status;
+	const u8 status = m_acia->status_r();
+	if (!machine().side_effects_disabled())
+	{
+		m_rs232_status = status;
+		m_rs232_status_output = status;
+	}
+	return status;
 }
 
 void herojr_state::rs232_w(offs_t offset, u8 data)

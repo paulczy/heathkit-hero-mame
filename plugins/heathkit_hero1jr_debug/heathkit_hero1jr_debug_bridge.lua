@@ -421,6 +421,7 @@ local supported_commands = {
   "get_registers",
   "set_registers",
   "read_mem",
+  "inspect_mem",
   "write_mem",
   "set_breakpoint",
   "clear_breakpoint",
@@ -950,6 +951,8 @@ local function cpu_clock_hz()
   return maincpu.clock or 0
 end
 
+local inspect_limit = 4096
+
 local function get_capabilities()
   return {
     system = system_name(),
@@ -957,7 +960,8 @@ local function get_capabilities()
     systemDescription = system_description(),
     sessionToken = os.getenv("HEATHKIT_HERO_SESSION_TOKEN"),
     engineBuild = emu.hero_engine_build and emu.hero_engine_build(),
-    pluginBuild = "hero-bridge-identity1",
+    pluginBuild = "hero-bridge-inspect1",
+    inspectMaxBytes = inspect_limit,
     protocolVersion = 1,
     transport = "tcp",
     cpuClockHz = cpu_clock_hz(),
@@ -997,6 +1001,78 @@ end
 
 local function read_u8(addr)
   return program_space():read_u8(addr & 0xffff)
+end
+
+local function inspect_u8(addr)
+  return program_space():inspect_u8(addr & 0xffff)
+end
+
+-- Only audited windows, in bus order. Never access holes or debug apertures.
+local function readable_windows(add)
+  local machine = manager.machine
+  local function image(tag, base, size)
+    local region = machine.memory.regions[tag .. ":cart:rom"]
+    if region then add(base, base + math.min(region.length, size) - 1) end
+  end
+  if system_name() == "herojr" then
+    local top = machine.output:get_value("herojr_ram_top")
+    if top == 0x07ff then add(0, 0x1fff) end -- U203 6116 mirrors
+    if top == 0x3fff then add(0, top) end
+    image(":cartslot", 0x6000, 0x2000)
+    add(0x8000, 0xd7ff)
+    add(0xd810, 0xd823)
+    add(0xd840, 0xd843)
+    -- U216 CS0=A7, no concurrent RTC/PIA select (A4..6 clear).
+    for base = 0xd880, 0xdf80, 0x100 do add(base, base + 15) end
+    add(0xe000, 0xffff)
+  elseif system_name() == "hero1" then
+    add(0, 0x0fff)
+    for slot = 102, 107 do
+      local tag = ":u" .. slot
+      local base = slot == 102 and 0x1000 or (slot - 102) * 0x2000
+      local size = slot == 102 and 0x1000 or 0x2000
+      if machine.devices[tag .. ":6116"] or machine.devices[tag .. ":6264"] then
+        add(base, base + size - 1) -- card performs RAM mirroring
+      elseif machine.devices[tag .. ":rom"] then
+        image(tag .. ":rom:rom", base, size)
+      end
+    end
+    add(0xc003, 0xc003)
+    add(0xc005, 0xc006)
+    for port = 0xc200, 0xc2a0, 0x20 do add(port, port) end
+    add(0xc300, 0xc300)
+    add(0xe000, 0xffff)
+  end
+end
+
+local function inspect_memory(params)
+  local addr, len = params.addr, params.len
+  if type(addr) ~= "number" or type(len) ~= "number" or addr % 1 ~= 0 or len % 1 ~= 0
+      or addr < 0 or len < 1 or len > inspect_limit or addr + len > 0x10000 then
+    error("invalid inspect_mem range")
+  end
+  local spans, cursor, limit = {}, addr, addr + len
+  local function gap(stop)
+    if cursor < stop then
+      spans[#spans + 1] = { addr = cursor, gap = stop - cursor }
+      cursor = stop
+    end
+  end
+  readable_windows(function(first, last)
+    if first >= limit or last < cursor then return end
+    gap(first)
+    local span = spans[#spans]
+    if not span or not span.bytes then
+      span = { addr = cursor, bytes = {} }
+      spans[#spans + 1] = span
+    end
+    while cursor <= last and cursor < limit do
+      span.bytes[#span.bytes + 1] = inspect_u8(cursor)
+      cursor = cursor + 1
+    end
+  end)
+  gap(limit)
+  return { spans = spans }
 end
 
 local function herojr_d842_snapshot(port_prefix, speech_prefix)
@@ -1068,20 +1144,20 @@ local function herojr_d823_snapshot()
 end
 
 local function reset_vector()
-  return ((read_u8(0xfffe) << 8) | read_u8(0xffff)) & 0xffff
+  return ((inspect_u8(0xfffe) << 8) | inspect_u8(0xffff)) & 0xffff
 end
 
-local function read_u16(addr)
-  return ((read_u8(addr) << 8) | read_u8(addr + 1)) & 0xffff
+local function inspect_u16(addr)
+  return ((inspect_u8(addr) << 8) | inspect_u8(addr + 1)) & 0xffff
 end
 
 local function stack_return_address()
   local sp = get_register("sp") & 0xffff
-  return read_u16(sp + 1)
+  return inspect_u16(sp + 1)
 end
 
 local function instruction_length(pc)
-  local opcode = read_u8(pc)
+  local opcode = inspect_u8(pc)
   if (opcode >= 0x20 and opcode <= 0x2f) or opcode == 0x8d then
     return 2
   elseif opcode >= 0x60 and opcode <= 0x6f then
@@ -1112,7 +1188,7 @@ end
 
 local function step_over_targets()
   local pc = get_register("pc") & 0xffff
-  local opcode = read_u8(pc)
+  local opcode = inspect_u8(pc)
   if opcode == 0x8d or opcode == 0xad or opcode == 0xbd then
     return { (pc + instruction_length(pc)) & 0xffff }
   end
@@ -1200,7 +1276,7 @@ local function get_io_state()
   --         does NOT clear IRQB1 (6821 datasheet, sonar spec §3.2 item 3
   --         adjudication) — safe bus read.
   local herojr_d821 = prefix == "herojr" and herojr_d821_snapshot() or 0
-  local herojr_d822 = prefix == "herojr" and read_u8(0xd822) or 0
+  local herojr_d822 = prefix == "herojr" and inspect_u8(0xd822) or 0
   local herojr_d823 = prefix == "herojr" and herojr_d823_snapshot() or 0
   local herojr_d841 = prefix == "herojr" and herojr_d841_snapshot(port_prefix) or 0
   if prefix == "herojr" then
@@ -1209,7 +1285,7 @@ local function get_io_state()
     herojr_control = herojr_d841
   end
   local herojr_d842 = prefix == "herojr" and herojr_d842_snapshot(port_prefix, speech_prefix) or 0
-  local herojr_d843 = prefix == "herojr" and read_u8(0xd843) or 0
+  local herojr_d843 = prefix == "herojr" and inspect_u8(0xd843) or 0
   local herojr_motion_detector = output_value(prefix .. "_motion_detector")
   local herojr_wheel_feedback = output_value(prefix .. "_wheel_feedback")
   local herojr_drive_activity = output_value(prefix .. "_drive_activity")
@@ -1229,12 +1305,12 @@ local function get_io_state()
   local herojr_power_off_time_us = output_value(prefix .. "_power_off_time_us")
   local herojr_power_cycles = output_value(prefix .. "_power_cycles")
   local experimental_output = prefix == "hero1" and indexed_output_value(port_prefix, 1) or 0
-  local experimental_input = prefix == "hero1" and read_u8(0xc2a0) or 0
-  local experimental_input_lines = prefix == "hero1" and read_u8(sensor_base + 0x0d) or 0
-  local experimental_irq_line = prefix == "hero1" and read_u8(sensor_base + 0x0e) or 1
-  local experimental_input_override = prefix == "hero1" and read_u8(sensor_base + 0x0f) ~= 0 or false
-  local experimental_interrupt_status = prefix == "hero1" and read_u8(0xc200) or 0
-  local experimental_irq_vector = prefix == "hero1" and { read_u8(0x002d), read_u8(0x002e), read_u8(0x002f) } or { 0, 0, 0 }
+  local experimental_input = prefix == "hero1" and inspect_u8(0xc2a0) or 0
+  local experimental_input_lines = prefix == "hero1" and inspect_u8(sensor_base + 0x0d) or 0
+  local experimental_irq_line = prefix == "hero1" and inspect_u8(sensor_base + 0x0e) or 1
+  local experimental_input_override = prefix == "hero1" and inspect_u8(sensor_base + 0x0f) ~= 0 or false
+  local experimental_interrupt_status = prefix == "hero1" and inspect_u8(0xc200) or 0
+  local experimental_irq_vector = prefix == "hero1" and { inspect_u8(0x002d), inspect_u8(0x002e), inspect_u8(0x002f) } or { 0, 0, 0 }
   local speech_power = output_value(speech_prefix .. "power")
   local logic_sleep_active = prefix == "hero1" and output_value(prefix .. "_logic_sleep_active") or 0
   local ram_write_protected = prefix == "hero1" and output_value(prefix .. "_ram_write_protected") or 0
@@ -2164,6 +2240,7 @@ local handlers = {
   get_registers = function() return get_registers() end,
   set_registers = set_registers,
   read_mem = read_memory,
+  inspect_mem = inspect_memory,
   write_mem = write_memory,
   set_breakpoint = set_breakpoint,
   clear_breakpoint = clear_breakpoint,
@@ -2583,7 +2660,7 @@ local function poll()
         local watch_addr = read_watchpoints_by_index[watchpoint_index]
         if watch_addr then
           local current_pc = get_register("pc")
-          local value = read_u8(watch_addr)
+          local value = debugger_manager().wpdata & 0xff
           debugger_manager().execution_state = "stop"
           emu.pause()
           last_stop_pc = current_pc

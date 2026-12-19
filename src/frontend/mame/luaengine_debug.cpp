@@ -370,6 +370,8 @@ void lua_engine::initialize_debug(sol::table &emu)
 
 	auto debugger_type = sol().registry().new_usertype<debugger_manager>("debugger", sol::no_constructor);
 	debugger_type.set_function("command", [] (debugger_manager &debug, std::string const &cmd) { debug.console().execute_command(cmd, false); });
+	// points.cpp captures the bus value before stopping, including on reads.
+	debugger_type["wpdata"] = sol::property([] (debugger_manager &debug) { return debug.cpu().global_symtable().value("wpdata"); });
 	debugger_type["consolelog"] = sol::property([] (debugger_manager &debug) { return wrap_textbuf(debug.console().get_console_textbuf()); });
 	debugger_type["errorlog"] = sol::property([](debugger_manager &debug) { return wrap_textbuf(debug.console().get_errorlog_textbuf()); });
 	debugger_type["visible_cpu"] = sol::property(

@@ -723,8 +723,9 @@ uint8_t mc146818_device::internal_read(offs_t offset)
 
 	case REG_D:
 		data = m_data[REG_D];
-		// valid RAM and time
-		m_data[REG_D] |= REG_D_VRT;
+		// Only a live read sets valid RAM and time.
+		if (!machine().side_effects_disabled())
+			m_data[REG_D] |= REG_D_VRT;
 		break;
 
 	default:

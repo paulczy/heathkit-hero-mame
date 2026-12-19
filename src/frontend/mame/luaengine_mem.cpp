@@ -543,6 +543,12 @@ void lua_engine::initialize_memory(sol::table &emu)
 			});
 	addr_space_type.set_function("read_i8", &addr_space::mem_read<s8>);
 	addr_space_type.set_function("read_u8", &addr_space::mem_read<u8>);
+	addr_space_type.set_function("inspect_u8",
+			[] (addr_space &sp, offs_t address)
+			{
+				auto const guard = sp.dev.device().machine().disable_side_effects();
+				return sp.mem_read<u8>(address);
+			});
 	addr_space_type.set_function("read_i16", &addr_space::mem_read<s16>);
 	addr_space_type.set_function("read_u16", &addr_space::mem_read<u16>);
 	addr_space_type.set_function("read_i32", &addr_space::mem_read<s32>);
