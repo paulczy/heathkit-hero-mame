@@ -838,8 +838,11 @@ local function emulated_time_seconds()
   return 0
 end
 
+-- Order across event kinds even when several changes share a frozen timestamp.
+local event_sequence = 0
 local function broadcast_event(name, payload)
-  local stamped = { event = name, payload = payload or {}, emulatedTimeSeconds = emulated_time_seconds() }
+  event_sequence = event_sequence + 1
+  local stamped = { event = name, sequence = event_sequence, payload = payload or {}, emulatedTimeSeconds = emulated_time_seconds() }
   for _, client in ipairs({ table.unpack(clients) }) do
     local ok = pcall(send_line, client, stamped)
     if not ok then
@@ -960,7 +963,7 @@ local function get_capabilities()
     systemDescription = system_description(),
     sessionToken = os.getenv("HEATHKIT_HERO_SESSION_TOKEN"),
     engineBuild = emu.hero_engine_build and emu.hero_engine_build(),
-    pluginBuild = "hero-bridge-inspect1",
+    pluginBuild = "hero-bridge-inspect2",
     inspectMaxBytes = inspect_limit,
     protocolVersion = 1,
     transport = "tcp",
@@ -990,6 +993,9 @@ local function write_memory(params)
 
   for i, byte in ipairs(bytes) do
     space:write_u8((addr + i - 1) & 0xffff, byte & 0xff)
+  end
+  if #bytes > 0 then
+    broadcast_event("mutation", { command = "write_mem", addr = addr & 0xffff, len = #bytes })
   end
 
   return {}
@@ -1561,7 +1567,7 @@ local function broadcast_io_changed(force)
   local encoded = encode_json(state)
   if encoded ~= last_io_state_encoded then
     local now = emu.time()
-    if not force and now < last_io_broadcast_time + 0.05 then
+    if not force and not manager.machine.paused and now < last_io_broadcast_time + 0.05 then
       return
     end
     last_io_state_encoded = encoded
@@ -1620,6 +1626,12 @@ local function broadcast_phoneme_events()
   })
 end
 
+-- Flush before the stop, even if a continue is already queued on the socket.
+local function broadcast_stop(payload)
+  broadcast_io_changed(true)
+  broadcast_event("stopped", payload)
+end
+
 local function set_registers(params)
   for name, _ in pairs(register_names) do
     if type(params[name]) == "number" then
@@ -1629,6 +1641,7 @@ local function set_registers(params)
   if type(params.pc) == "number" then
     set_register("wai", 0)
   end
+  broadcast_event("mutation", { command = "set_registers", registers = get_registers() })
   return {}
 end
 
@@ -1820,6 +1833,7 @@ local function set_sensor(params)
     -- User-facing true means asserted; P403 pin 28 is electrically low.
     write_u8(sensor_base + 0x0e, sensor_state.experimentalIrq and 0 or 1)
   end
+  broadcast_event("mutation", { command = "set_sensor", name = name })
   broadcast_io_changed(true)
   return {}
 end
@@ -1843,6 +1857,7 @@ local function press_key(params)
       set_herojr_keypad_field(key, true)
     end
   end
+  broadcast_event("mutation", { command = "press_key", key = key })
   broadcast_io_changed(true)
   return {}
 end
@@ -1863,6 +1878,7 @@ apply_key_release = function(key)
       set_herojr_keypad_field(key, false)
     end
   end
+  broadcast_event("mutation", { command = "release_key", key = key })
   broadcast_io_changed(true)
 end
 
@@ -1915,6 +1931,7 @@ local function set_sleep_norm(params)
     error("set_sleep_norm requires HERO Jr SLEEP_NORM input")
   end
 
+  broadcast_event("mutation", { command = "set_sleep_norm" })
   broadcast_io_changed(true)
   return { sleepNorm = norm and 1 or 0 }
 end
@@ -2155,6 +2172,7 @@ local function initialize_herojr_warm_context(params)
   read_rtc_register(0x0d)
   write_rtc_register(0x0e, 0xff)
   initialize_herojr_retained_ram_context(t)
+  broadcast_event("mutation", { command = "initialize_herojr_warm_context" })
 
   return {
     rtcWarmFlag = 0xff,
@@ -2228,6 +2246,7 @@ local function reset_machine(params)
   end
   emu.unpause()
   cpu_debug():go()
+  broadcast_event("mutation", { command = "reset_machine" })
   broadcast_io_changed(true)
   -- The pump answers this request once the reset has observably completed;
   -- an immediate response would let the client pause the machine with the
@@ -2241,7 +2260,12 @@ local handlers = {
   set_registers = set_registers,
   read_mem = read_memory,
   inspect_mem = inspect_memory,
-  write_mem = write_memory,
+  write_mem = function(params)
+    local result = write_memory(params)
+    -- Sample each frozen write before a pipelined write or continue can hide it.
+    if manager.machine.paused then broadcast_io_changed() end
+    return result
+  end,
   set_breakpoint = set_breakpoint,
   clear_breakpoint = clear_breakpoint,
   set_read_watchpoint = set_read_watchpoint,
@@ -2264,7 +2288,7 @@ local handlers = {
     pending_step_seen_run = false
     debugger_manager().execution_state = "stop"
     emu.pause()
-    broadcast_event("stopped", { reason = "pause", addr = get_register("pc") })
+    broadcast_stop({ reason = "pause", addr = get_register("pc") })
     return {}
   end,
   pause_for_setup = function()
@@ -2275,6 +2299,7 @@ local handlers = {
     pending_step_seen_run = false
     debugger_manager().execution_state = "stop"
     emu.pause()
+    broadcast_io_changed(true)
     return {}
   end,
   step_in = function()
@@ -2607,7 +2632,7 @@ local function poll()
         emu.pause()
         clear_temp_step_breakpoints()
         reset_ack_stop_seen = true
-        broadcast_event("stopped", { reason = pending_step_reason, addr = addr })
+        broadcast_stop({ reason = pending_step_reason, addr = addr })
         pending_step_reason = nil
         pending_step_start_pc = nil
         pending_step_seen_run = false
@@ -2642,7 +2667,7 @@ local function poll()
           last_stop_pc = current_pc
           reset_ack_stop_seen = true
           trace("broadcast stopped reason=step addr=" .. trace_address(current_pc))
-          broadcast_event("stopped", { reason = "step", addr = current_pc })
+          broadcast_stop({ reason = "step", addr = current_pc })
           pending_step_reason = nil
           pending_step_start_pc = nil
           pending_step_seen_run = false
@@ -2652,7 +2677,7 @@ local function poll()
           last_stop_pc = addr
           reset_ack_stop_seen = true
           trace("broadcast stopped reason=breakpoint addr=" .. trace_address(addr) .. " index=" .. tostring(breakpoint_index))
-          broadcast_event("stopped", { reason = "breakpoint", addr = addr, breakpoint = breakpoint_index })
+          broadcast_stop({ reason = "breakpoint", addr = addr, breakpoint = breakpoint_index })
         end
       end
       if triggered_wp then
@@ -2666,7 +2691,7 @@ local function poll()
           last_stop_pc = current_pc
           reset_ack_stop_seen = true
           trace("broadcast stopped reason=robotLanguageRead addr=" .. trace_address(watch_addr) .. " value=$" .. string.format("%02X", value) .. " pc=" .. trace_address(current_pc) .. " index=" .. tostring(watchpoint_index))
-          broadcast_event("stopped", {
+          broadcast_stop({
             reason = "robotLanguageRead",
             addr = watch_addr,
             pc = current_pc,
