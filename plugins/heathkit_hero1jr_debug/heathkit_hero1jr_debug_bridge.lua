@@ -800,9 +800,12 @@ end
 
 -- Single removal path: close, drop per-client framing state, and remove by
 -- identity (an index captured before a nested removal can go stale).
-local drop_framing_state
+local drop_framing_state, release_client_stops
+local fresh_stop_client
 
 local function drop_client(client)
+  if clients[1] ~= client then return end
+  table.remove(clients, 1)
   if pending_reset_ack and pending_reset_ack.client == client then
     pending_reset_ack = nil
   end
@@ -819,12 +822,14 @@ local function drop_client(client)
   if drop_framing_state then
     drop_framing_state(client)
   end
-  for index, candidate in ipairs(clients) do
-    if candidate == client then
-      table.remove(clients, index)
-      return
-    end
+  release_client_stops(socket_id)
+  -- The stop scan runs before receive. EOF or a failed send in that same
+  -- pump can otherwise strand a just-triggered private halt with no observer.
+  if fresh_stop_client == client and debugger_manager().execution_state == "stop" then
+    emu.unpause()
+    cpu_debug():go()
   end
+  fresh_stop_client = nil
 end
 
 -- Observations need machine-time correlation: wall clock cannot resolve
@@ -962,7 +967,7 @@ local function get_capabilities()
     systemDescription = system_description(),
     sessionToken = os.getenv("HEATHKIT_HERO_SESSION_TOKEN"),
     engineBuild = emu.hero_engine_build and emu.hero_engine_build(),
-    pluginBuild = "hero-bridge-stops3",
+    pluginBuild = "hero-bridge-stops5",
     inspectMaxBytes = inspect_limit,
     protocolVersion = 1,
     transport = "tcp",
@@ -1627,6 +1632,13 @@ end
 
 -- Flush before the stop, even if a continue is already queued on the socket.
 local function broadcast_stop(payload)
+  fresh_stop_client = nil
+  if payload.owners and #payload.owners > 0 then
+    fresh_stop_client = clients[1]
+    for _, owner in ipairs(payload.owners) do
+      if owner.socket ~= socket_id then fresh_stop_client = nil end
+    end
+  end
   broadcast_io_changed(true)
   broadcast_event("stopped", payload)
 end
@@ -1735,6 +1747,20 @@ local function clear_temp_step_breakpoints()
     release_stop(by_index.execution[index], owner)
   end
   temp_step_breakpoints = {}
+end
+
+-- The pump runs outside CPU memory accesses. Native clear detaches the tap
+-- here, without changing execution state or using the stopped-only RPC.
+release_client_stops = function(socket)
+  pending_step_reason, pending_step_start_pc, pending_step_seen_run = nil, nil, false
+  clear_temp_step_breakpoints()
+  for _, addresses in pairs(stops) do
+    for _, point in pairs(addresses) do
+      for _, owner in pairs(point.owners) do
+        if owner.socket == socket then release_stop(point, owner) end
+      end
+    end
+  end
 end
 
 local function run_to_step_targets(targets)
@@ -2302,6 +2328,7 @@ local handlers = {
     return {}
   end,
   pause_for_setup = function()
+    fresh_stop_client = nil
     trace("pause_for_setup request pc=" .. trace_address(get_register("pc")))
     clear_temp_step_breakpoints()
     pending_step_reason = nil
@@ -2498,10 +2525,8 @@ local function poll_client(client)
         end
       end
       return true
-    elseif err == "closed" then
-      return false
     else
-      return true
+      return false -- EOF, reset or another terminal receive error
     end
   end
 end
@@ -2559,6 +2584,7 @@ local function bridge_ready_to_serve()
 end
 
 local function poll()
+  fresh_stop_client = nil
   if herojr_initial_sleep_pending and set_herojr_sleep_norm_field(false) then
     herojr_initial_sleep_pending = false
     emu.print_info(log_prefix() .. ": initialized HERO Jr Sleep/Norm switch to Sleep")
@@ -2657,6 +2683,8 @@ local function poll()
       -- already nulls a triggered temp breakpoint fork-side on bpclear).
       local triggered_bp = cpu_debug():triggered_breakpoint()
       local triggered_wp = cpu_debug():triggered_watchpoint()
+      -- A failed breakpoint broadcast can free the native watchpoint below.
+      local watchpoint_index = triggered_wp and triggered_wp.index
       if herojr_reset_release_at then
         -- Belt-and-suspenders: points are disabled across the reset engage
         -- window, so no stop should reach here; if one does (e.g. a stop
@@ -2695,7 +2723,6 @@ local function poll()
         end
       end
       if triggered_wp then
-        local watchpoint_index = triggered_wp.index
         local point = by_index.read[watchpoint_index]
         local watch_addr = point and point.addr
         if watch_addr then
@@ -2776,7 +2803,9 @@ local function poll()
       if not client then
         break
       end
-      client:settimeout(0)
+      -- Zero masks WSAECONNRESET in LuaSocket. Let select retry recv on
+      -- a readable socket, with a timeout that truncates to zero microseconds.
+      client:settimeout(1e-7)
       if #clients >= 1 then
         -- G0-04 single-client bridge: the second concurrent client is
         -- actively refused — an explicit error line, then a deliberate
