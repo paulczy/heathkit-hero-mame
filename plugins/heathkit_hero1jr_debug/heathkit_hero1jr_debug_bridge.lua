@@ -967,7 +967,7 @@ local function get_capabilities()
     systemDescription = system_description(),
     sessionToken = os.getenv("HEATHKIT_HERO_SESSION_TOKEN"),
     engineBuild = emu.hero_engine_build and emu.hero_engine_build(),
-    pluginBuild = "hero-bridge-stops5",
+    pluginBuild = "hero-bridge-input2",
     inspectMaxBytes = inspect_limit,
     protocolVersion = 1,
     transport = "tcp",
@@ -1096,7 +1096,7 @@ local function herojr_d842_snapshot(port_prefix, speech_prefix)
   return (control & 0x3f) | (request ~= 0 and 0x80 or 0)
 end
 
-local function herojr_d841_snapshot(port_prefix)
+local function herojr_d841_snapshot(driven)
   -- $D841 (U215 port B) composed from driver outputs, never a bus read:
   -- on a 6821 a Peripheral Register B READ is the ONLY thing that clears
   -- the latched IRQB1 sonar-echo flag ($D843 bit 7) — the ROM leans on
@@ -1105,12 +1105,11 @@ local function herojr_d841_snapshot(port_prefix)
   -- echoes the firmware is entitled to see (hero-jr-sonar-spec.md §3.2
   -- item 3, implemented 2026-07-03). Mirrors the driver's
   -- u215_speech_power_r peripheral-register composition:
-  --   bits 0-3, 5, 7 = the CPU-driven port B output latch (port_out_1),
+  --   outputs = ORB & DDRB, inputs = external lines masked by ~DDRB,
   --   bit 4 = serial ADC output bit (herojr_adc_output),
   --   bit 6 = Sleep/Norm switch (ioport read — side-effect-free, the same
   --           m_sleep_norm->read() the driver performs).
   local output = manager.machine.output
-  local driven = output:get_value("herojr_u215_port_b") or 0
   local ddr = output:get_value("herojr_u215_ddr_b") or 0
   local adc_output = output:get_value("herojr_adc_output") or 0
   local sleep_norm = 1
@@ -1263,7 +1262,6 @@ local function get_io_state()
   local main_drive = indexed_output_value(port_prefix, 5)
   local arm_select_speech_clock = indexed_output_value(port_prefix, 6)
   local system_select = indexed_output_value(port_prefix, 7)
-  local herojr_control = indexed_output_value(port_prefix, 1)
   -- Side-effect adjudication for the herojr io snapshot, which runs every
   -- frame while a client is connected (hero-jr-rtc-spec.md §3.3). Each
   -- address is bus-read ONLY if the driver's read handler is provably free
@@ -1288,12 +1286,8 @@ local function get_io_state()
   local herojr_d821 = prefix == "herojr" and herojr_d821_snapshot() or 0
   local herojr_d822 = prefix == "herojr" and inspect_u8(0xd822) or 0
   local herojr_d823 = prefix == "herojr" and herojr_d823_snapshot() or 0
-  local herojr_d841 = prefix == "herojr" and herojr_d841_snapshot(port_prefix) or 0
-  if prefix == "herojr" then
-    -- All decoded sense/control fields describe physical U215 PB pins, not
-    -- the raw ORB latch. DDR input bits must not actuate attached hardware.
-    herojr_control = herojr_d841
-  end
+  local herojr_driven = prefix == "herojr" and output_value("herojr_u215_port_b") or 0
+  local herojr_d841 = prefix == "herojr" and herojr_d841_snapshot(herojr_driven) or 0
   local herojr_d842 = prefix == "herojr" and herojr_d842_snapshot(port_prefix, speech_prefix) or 0
   local herojr_d843 = prefix == "herojr" and inspect_u8(0xd843) or 0
   local herojr_motion_detector = output_value(prefix .. "_motion_detector")
@@ -1338,13 +1332,11 @@ local function get_io_state()
   if prefix == "hero1" then
     speech_power = (system_select >> 3) & 0x01
   elseif prefix == "herojr" then
-    system_select = herojr_control
+    system_select = herojr_d841
     eye_ear_select = 0
     main_power = 0
-    sense_power = (herojr_control >> 5) & 0x01
     display_power = 0
     motion_power = 0
-    sonar_power = (herojr_control >> 5) & 0x01
     tape_out = 0
   end
 
@@ -1449,6 +1441,7 @@ local function get_io_state()
   end
 
   local function build_herojr_io_state()
+    local pb5 = (herojr_driven >> 5) & 0x01
     return {
       keypad = pressed,
       ports = {
@@ -1515,16 +1508,16 @@ local function get_io_state()
         banking = "unsupported"
       },
       sense = {
-        control = herojr_control,
-        sensePower = sense_power,
+        control = herojr_d841,
+        sensePower = (herojr_driven >> 1) & 0x01,
         sleepNorm = (herojr_d841 >> 6) & 0x01,
-        soundLightSelect = (herojr_control >> 2) & 0x01,
-        adcChipSelect = (herojr_control >> 3) & 0x01,
+        soundLightSelect = (herojr_driven >> 2) & 0x01,
+        adcChipSelect = (herojr_driven >> 3) & 0x01,
         adcOutput = herojr_adc_output,
-        adcOutputStatus = (herojr_control >> 4) & 0x01,
+        adcOutputStatus = (herojr_d841 >> 4) & 0x01,
         adcSample = herojr_adc_sample,
-        adcClock = (herojr_control >> 5) & 0x01,
-        sonarPower = sonar_power,
+        adcClock = pb5,
+        sonarBlanking = pb5,
         sonarDistanceInches = herojr_sonar_distance,
         sonarEcho = herojr_sonar_echo,
         sonarEchoStatus = (herojr_d843 >> 7) & 0x01,
