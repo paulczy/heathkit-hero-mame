@@ -83,11 +83,9 @@ local keypad_end = 0xd106
 local server = nil
 local clients = {}
 local receive_buffers = {}
-local breakpoints_by_addr = {}
-local breakpoints_by_index = {}
-local read_watchpoints_by_addr = {}
-local read_watchpoints_by_index = {}
-local read_watchpoint_one_shot_by_index = {}
+local stops = { execution = {}, read = {}, write = {} }
+local by_index = { execution = {}, read = {}, write = {} }
+local socket_id, stop_revision, step_id = 0, 0, 0
 local temp_step_breakpoints = {}
 local last_stop_pc = nil
 local last_io_state_encoded = nil
@@ -423,6 +421,7 @@ local supported_commands = {
   "read_mem",
   "inspect_mem",
   "write_mem",
+  "list_stops",
   "set_breakpoint",
   "clear_breakpoint",
   "set_read_watchpoint",
@@ -963,7 +962,7 @@ local function get_capabilities()
     systemDescription = system_description(),
     sessionToken = os.getenv("HEATHKIT_HERO_SESSION_TOKEN"),
     engineBuild = emu.hero_engine_build and emu.hero_engine_build(),
-    pluginBuild = "hero-bridge-inspect2",
+    pluginBuild = "hero-bridge-stops3",
     inspectMaxBytes = inspect_limit,
     protocolVersion = 1,
     transport = "tcp",
@@ -1645,87 +1644,95 @@ local function set_registers(params)
   return {}
 end
 
-local function set_breakpoint(params)
-  local addr = assert(params.addr, "set_breakpoint requires addr")
-  addr = addr & 0xffff
-  local state = manager.machine.debugger and manager.machine.debugger.execution_state or "unknown"
-  trace("set_breakpoint request addr=" .. trace_address(addr) .. " pc=" .. trace_address(get_register("pc")) .. " state=" .. tostring(state))
-  if not breakpoints_by_addr[addr] then
-    local index = cpu_debug():bpset(addr, "", "")
-    breakpoints_by_addr[addr] = index
-    breakpoints_by_index[index] = addr
-    trace("set_breakpoint applied addr=" .. trace_address(addr) .. " index=" .. tostring(index))
-  else
-    trace("set_breakpoint reused addr=" .. trace_address(addr) .. " index=" .. tostring(breakpoints_by_addr[addr]))
-  end
-  return { breakpoint = breakpoints_by_addr[addr] }
+local function owner_key(owner)
+  return owner.socket .. ":" .. owner.type .. ":" .. owner.id
 end
 
-local function clear_breakpoint(params)
-  local addr = assert(params.addr, "clear_breakpoint requires addr")
-  addr = addr & 0xffff
-  local index = breakpoints_by_addr[addr]
-  trace("clear_breakpoint request addr=" .. trace_address(addr) .. " index=" .. tostring(index))
-  if index then
-    cpu_debug():bpclear(index)
-    breakpoints_by_addr[addr] = nil
-    breakpoints_by_index[index] = nil
-    trace("clear_breakpoint applied addr=" .. trace_address(addr) .. " index=" .. tostring(index))
-  end
-  return {}
+local function describe_point(point)
+  local owners = {}
+  for _, owner in pairs(point.owners) do owners[#owners + 1] = owner end
+  table.sort(owners, function(a, b) return owner_key(a) < owner_key(b) end)
+  return { kind = point.kind, addr = point.addr, index = point.index, owners = owners }
 end
 
-local function set_read_watchpoint(params)
-  local addr = assert(params.addr, "set_read_watchpoint requires addr")
-  addr = addr & 0xffff
-  local one_shot = params.oneShot ~= false
-  local state = manager.machine.debugger and manager.machine.debugger.execution_state or "unknown"
-  trace("set_read_watchpoint request addr=" .. trace_address(addr) .. " one_shot=" .. tostring(one_shot) .. " pc=" .. trace_address(get_register("pc")) .. " state=" .. tostring(state))
-  ensure_debugger_stopped_for_watchpoint("set_read_watchpoint")
-  if not read_watchpoints_by_addr[addr] then
-    local index = cpu_debug():wpset(program_space(), "r", addr, 1, "", "")
-    read_watchpoints_by_addr[addr] = index
-    read_watchpoints_by_index[index] = addr
-    trace("set_read_watchpoint applied addr=" .. trace_address(addr) .. " index=" .. tostring(index))
-  else
-    trace("set_read_watchpoint reused addr=" .. trace_address(addr) .. " index=" .. tostring(read_watchpoints_by_addr[addr]))
+local function list_stops()
+  local debug, points = cpu_debug(), {}
+  -- MAME allocates the program-space watchpoint vector on the first wpset.
+  local native = { execution = debug:bplist() }
+  if next(stops.read) then native.read = debug:wplist(program_space()) end
+  for kind, addresses in pairs(stops) do
+    for addr, point in pairs(addresses) do
+      local entry = native[kind][point.index]
+      assert(entry and entry.address == addr and entry.index == point.index, "missing managed " .. kind)
+      assert(kind == "execution" or (entry.type == "r" and entry.length == 1), "wrong native watchpoint")
+      local item = describe_point(point)
+      item.enabled = entry.enabled
+      points[#points + 1] = item
+    end
   end
-
-  local index = read_watchpoints_by_addr[addr]
-  read_watchpoint_one_shot_by_index[index] = one_shot
-  return { watchpoint = index }
+  return { revision = stop_revision, socket = socket_id, points = points }
 end
 
-local function clear_read_watchpoint_by_index(index)
-  local addr = read_watchpoints_by_index[index]
-  if addr then
-    pcall(function()
-      cpu_debug():wpclear(index)
-    end)
-    read_watchpoints_by_index[index] = nil
-    read_watchpoints_by_addr[addr] = nil
-    read_watchpoint_one_shot_by_index[index] = nil
-    trace("clear_read_watchpoint applied addr=" .. trace_address(addr) .. " index=" .. tostring(index))
+local function acquire_stop(kind, addr, owner)
+  local point = stops[kind][addr]
+  if not point then
+    local index = kind == "execution" and cpu_debug():bpset(addr, "", "")
+      or cpu_debug():wpset(program_space(), "r", addr, 1, "", "")
+    point = { kind = kind, addr = addr, index = index, owners = {}, count = 0 }
+    stops[kind][addr], by_index[kind][index] = point, point
   end
+  local key = owner_key(owner)
+  if not point.owners[key] then
+    point.owners[key] = owner
+    point.count = point.count + 1
+    stop_revision = stop_revision + 1
+  end
+  return point
 end
 
-local function clear_read_watchpoint(params)
-  local addr = assert(params.addr, "clear_read_watchpoint requires addr")
-  addr = addr & 0xffff
-  local index = read_watchpoints_by_addr[addr]
-  trace("clear_read_watchpoint request addr=" .. trace_address(addr) .. " index=" .. tostring(index))
-  if index then
-    ensure_debugger_stopped_for_watchpoint("clear_read_watchpoint")
-    clear_read_watchpoint_by_index(index)
+local function release_stop(point, owner)
+  local key = owner_key(owner)
+  if not point or not point.owners[key] then return end
+  local kind, index = point.kind, point.index
+  if point.count == 1 then
+    if kind == "execution" then assert(cpu_debug():bpclear(index))
+    else assert(cpu_debug():wpclear(index)) end
+    stops[kind][point.addr], by_index[kind][index] = nil, nil
   end
-  return {}
+  point.owners[key] = nil
+  point.count = point.count - 1
+  stop_revision = stop_revision + 1
+end
+
+local function stop_handler(kind, setting)
+  local read = kind == "read"
+  local name = (setting and "set_" or "clear_") .. (read and "read_watchpoint" or "breakpoint")
+  return function(params)
+    local addr = assert(params.addr, name .. " requires addr") & 0xffff
+    local point = stops[kind][addr]
+    if read and (setting or point) then ensure_debugger_stopped_for_watchpoint(name) end
+    local spec = params.owner
+    local owner = { socket = params.owner and socket_id or 0, type = "binding", id = "" }
+    if spec then
+      assert(type(spec.id) == "string" and #spec.id > 0, "expected owner id")
+      assert(spec.type == "binding" or (read and spec.type == "request"), "invalid stop owner")
+      owner.type, owner.id = spec.type, spec.id
+    elseif read and ((setting and params.oneShot ~= false) or
+        (not setting and point and not point.owners[owner_key(owner)])) then
+      owner.type = "request"
+    end
+    if setting then
+      point = acquire_stop(kind, addr, owner)
+    else
+      release_stop(point, owner)
+    end
+    return { revision = stop_revision, [read and "watchpoint" or "breakpoint"] = point and point.index }
+  end
 end
 
 local function clear_temp_step_breakpoints()
-  for index, _ in pairs(temp_step_breakpoints) do
-    pcall(function()
-      cpu_debug():bpclear(index)
-    end)
+  for index, owner in pairs(temp_step_breakpoints) do
+    release_stop(by_index.execution[index], owner)
   end
   temp_step_breakpoints = {}
 end
@@ -1744,9 +1751,11 @@ local function run_to_step_targets(targets)
     end
   end
 
+  step_id = step_id + 1
+  local owner = { socket = socket_id, type = "temporary", id = tostring(step_id) }
   for addr, _ in pairs(unique) do
-    local index = cpu_debug():bpset(addr, "", "")
-    temp_step_breakpoints[index] = addr
+    local point = acquire_stop("execution", addr, owner)
+    temp_step_breakpoints[point.index] = owner
   end
   trace("step targets reason=" .. tostring(pending_step_reason) .. " start_pc=" .. trace_address(pending_step_start_pc or 0) .. " targets=" .. trace_address_list(unique))
   emu.unpause()
@@ -1951,8 +1960,8 @@ local function bridge_debug_snapshot()
     profile = system_name(),
     pc = trace_address(get_register("pc")),
     debugger_state = manager.machine.debugger and manager.machine.debugger.execution_state or "unknown",
-    active_breakpoints = snapshot_address_map(breakpoints_by_addr),
-    active_read_watchpoints = snapshot_address_map(read_watchpoints_by_addr),
+    active_breakpoints = snapshot_address_map(stops.execution),
+    active_read_watchpoints = snapshot_address_map(stops.read),
     last_stop_pc = last_stop_pc and trace_address(last_stop_pc) or nil
   }
 
@@ -2266,10 +2275,11 @@ local handlers = {
     if manager.machine.paused then broadcast_io_changed() end
     return result
   end,
-  set_breakpoint = set_breakpoint,
-  clear_breakpoint = clear_breakpoint,
-  set_read_watchpoint = set_read_watchpoint,
-  clear_read_watchpoint = clear_read_watchpoint,
+  list_stops = list_stops,
+  set_breakpoint = stop_handler("execution", true),
+  clear_breakpoint = stop_handler("execution", false),
+  set_read_watchpoint = stop_handler("read", true),
+  clear_read_watchpoint = stop_handler("read", false),
   continue = function()
     trace("continue request pc=" .. trace_address(get_register("pc")))
     clear_temp_step_breakpoints()
@@ -2630,9 +2640,12 @@ local function poll()
         last_stop_pc = addr
         debugger_manager().execution_state = "stop"
         emu.pause()
+        local target = stops.execution[addr]
+        local hit = target and temp_step_breakpoints[target.index] and describe_point(target)
         clear_temp_step_breakpoints()
         reset_ack_stop_seen = true
-        broadcast_stop({ reason = pending_step_reason, addr = addr })
+        broadcast_stop({ reason = pending_step_reason, addr = addr, owners = hit and hit.owners,
+          breakpoint = hit and hit.index })
         pending_step_reason = nil
         pending_step_start_pc = nil
         pending_step_seen_run = false
@@ -2657,9 +2670,10 @@ local function poll()
       end
       if triggered_bp then
         local breakpoint_index = triggered_bp.index
-        local temp_addr = temp_step_breakpoints[breakpoint_index]
-        local addr = breakpoints_by_index[breakpoint_index]
-        if temp_addr then
+        local point = by_index.execution[breakpoint_index]
+        local addr = point and point.addr
+        if temp_step_breakpoints[breakpoint_index] then
+          local hit = describe_point(point)
           local current_pc = get_register("pc")
           debugger_manager().execution_state = "stop"
           emu.pause()
@@ -2667,7 +2681,7 @@ local function poll()
           last_stop_pc = current_pc
           reset_ack_stop_seen = true
           trace("broadcast stopped reason=step addr=" .. trace_address(current_pc))
-          broadcast_stop({ reason = "step", addr = current_pc })
+          broadcast_stop({ reason = "step", addr = current_pc, owners = hit.owners, breakpoint = breakpoint_index })
           pending_step_reason = nil
           pending_step_start_pc = nil
           pending_step_seen_run = false
@@ -2677,12 +2691,13 @@ local function poll()
           last_stop_pc = addr
           reset_ack_stop_seen = true
           trace("broadcast stopped reason=breakpoint addr=" .. trace_address(addr) .. " index=" .. tostring(breakpoint_index))
-          broadcast_stop({ reason = "breakpoint", addr = addr, breakpoint = breakpoint_index })
+          broadcast_stop({ reason = "breakpoint", addr = addr, breakpoint = breakpoint_index, owners = describe_point(point).owners })
         end
       end
       if triggered_wp then
         local watchpoint_index = triggered_wp.index
-        local watch_addr = read_watchpoints_by_index[watchpoint_index]
+        local point = by_index.read[watchpoint_index]
+        local watch_addr = point and point.addr
         if watch_addr then
           local current_pc = get_register("pc")
           local value = debugger_manager().wpdata & 0xff
@@ -2691,16 +2706,18 @@ local function poll()
           last_stop_pc = current_pc
           reset_ack_stop_seen = true
           trace("broadcast stopped reason=robotLanguageRead addr=" .. trace_address(watch_addr) .. " value=$" .. string.format("%02X", value) .. " pc=" .. trace_address(current_pc) .. " index=" .. tostring(watchpoint_index))
+          local hit = describe_point(point)
+          for _, owner in ipairs(hit.owners) do
+            if owner.type == "request" then release_stop(point, owner) end
+          end
           broadcast_stop({
             reason = "robotLanguageRead",
+            owners = hit.owners,
             addr = watch_addr,
             pc = current_pc,
             value = value,
             watchpoint = watchpoint_index
           })
-          if read_watchpoint_one_shot_by_index[watchpoint_index] then
-            clear_read_watchpoint_by_index(watchpoint_index)
-          end
         end
       end
     end
@@ -2774,6 +2791,7 @@ local function poll()
         -- No greeting event: the protocol's readiness contract is the
         -- client's own request/response round trip (the old `ready` event
         -- proved nothing a client could rely on and was deleted).
+        socket_id = socket_id + 1
         clients[#clients + 1] = client
       end
     end
