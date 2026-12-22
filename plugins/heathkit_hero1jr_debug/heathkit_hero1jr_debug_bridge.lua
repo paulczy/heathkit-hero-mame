@@ -967,7 +967,7 @@ local function get_capabilities()
     systemDescription = system_description(),
     sessionToken = os.getenv("HEATHKIT_HERO_SESSION_TOKEN"),
     engineBuild = emu.hero_engine_build and emu.hero_engine_build(),
-    pluginBuild = "hero-bridge-input2",
+    pluginBuild = "hero-bridge-stops7",
     inspectMaxBytes = inspect_limit,
     protocolVersion = 1,
     transport = "tcp",
@@ -1660,19 +1660,37 @@ local function describe_point(point)
   return { kind = point.kind, addr = point.addr, index = point.index, owners = owners }
 end
 
+local reset_points
+-- The program vector exists after the first wpset, even if the last
+-- managed point is released mid-RESET and only native points remain.
+local program_watchpoints_allocated = false
+local function native_points(kind)
+  if kind == "execution" then return cpu_debug():bplist() end
+  if kind == "read" and program_watchpoints_allocated then return cpu_debug():wplist(program_space()) end
+  return {}
+end
+
+local function forget_point(point)
+  stops[point.kind][point.addr], by_index[point.kind][point.index] = nil, nil
+  if reset_points then reset_points[point.kind][point.index] = nil end
+  stop_revision = stop_revision + point.count
+end
+
 local function list_stops()
-  local debug, points = cpu_debug(), {}
-  -- MAME allocates the program-space watchpoint vector on the first wpset.
-  local native = { execution = debug:bplist() }
-  if next(stops.read) then native.read = debug:wplist(program_space()) end
+  local points = {}
   for kind, addresses in pairs(stops) do
+    local native = native_points(kind)
     for addr, point in pairs(addresses) do
-      local entry = native[kind][point.index]
-      assert(entry and entry.address == addr and entry.index == point.index, "missing managed " .. kind)
-      assert(kind == "execution" or (entry.type == "r" and entry.length == 1), "wrong native watchpoint")
-      local item = describe_point(point)
-      item.enabled = entry.enabled
-      points[#points + 1] = item
+      local entry = native[point.index]
+      if not entry then
+        forget_point(point)
+      else
+        assert(entry.address == addr and entry.index == point.index, "wrong managed " .. kind)
+        assert(kind == "execution" or (entry.type == "r" and entry.length == 1), "wrong native watchpoint")
+        local item = describe_point(point)
+        item.enabled = entry.enabled
+        points[#points + 1] = item
+      end
     end
   end
   return { revision = stop_revision, socket = socket_id, points = points }
@@ -1683,6 +1701,7 @@ local function acquire_stop(kind, addr, owner)
   if not point then
     local index = kind == "execution" and cpu_debug():bpset(addr, "", "")
       or cpu_debug():wpset(program_space(), "r", addr, 1, "", "")
+    if kind == "read" then program_watchpoints_allocated = true end
     point = { kind = kind, addr = addr, index = index, owners = {}, count = 0 }
     stops[kind][addr], by_index[kind][index] = point, point
   end
@@ -1695,14 +1714,20 @@ local function acquire_stop(kind, addr, owner)
   return point
 end
 
-local function release_stop(point, owner)
+local function release_stop(point, owner, explicit)
   local key = owner_key(owner)
   if not point or not point.owners[key] then return end
   local kind, index = point.kind, point.index
   if point.count == 1 then
-    if kind == "execution" then assert(cpu_debug():bpclear(index))
-    else assert(cpu_debug():wpclear(index)) end
-    stops[kind][point.addr], by_index[kind][index] = nil, nil
+    if kind == "execution" then cpu_debug():bpclear(index) else cpu_debug():wpclear(index) end
+    if native_points(kind)[index] then
+      local message = "native " .. kind .. " clear failed for index " .. index
+      if explicit then error(message) end
+      -- No caller to reject during teardown or hit consumption. Disarm the orphan.
+      if kind == "execution" then cpu_debug():bpdisable(index) else cpu_debug():wpdisable(index) end
+      emu.print_error(log_prefix() .. ": " .. message)
+    end
+    return forget_point(point)
   end
   point.owners[key] = nil
   point.count = point.count - 1
@@ -1729,7 +1754,7 @@ local function stop_handler(kind, setting)
     if setting then
       point = acquire_stop(kind, addr, owner)
     else
-      release_stop(point, owner)
+      release_stop(point, owner, true)
     end
     return { revision = stop_revision, [read and "watchpoint" or "breakpoint"] = point and point.index }
   end
@@ -2221,6 +2246,36 @@ local function initialize_herojr_warm_context(params)
   }
 end
 
+local function hold_points()
+  if reset_points then return end -- a second RESET extends the same hold
+  reset_points = {}
+  for _, kind in ipairs({"execution", "read"}) do
+    local saved = {}
+    for index, entry in pairs(native_points(kind)) do
+      saved[index] = entry.enabled
+      if entry.enabled then
+        if kind == "execution" then cpu_debug():bpdisable(index) else cpu_debug():wpdisable(index) end
+      end
+    end
+    reset_points[kind] = saved
+  end
+end
+
+local function restore_points()
+  for kind, saved in pairs(reset_points) do
+    for index, entry in pairs(native_points(kind)) do
+      if saved[index] ~= nil and entry.enabled ~= saved[index] then
+        if kind == "execution" then
+          if saved[index] then cpu_debug():bpenable(index) else cpu_debug():bpdisable(index) end
+        else
+          if saved[index] then cpu_debug():wpenable(index) else cpu_debug():wpdisable(index) end
+        end
+      end
+    end
+  end
+  reset_points = nil
+end
+
 local function reset_machine(params)
   local preserve_herojr_keys = system_name() == "herojr" and params and params.preserveKeys == true
   -- Arm the deferred-acknowledgement state BEFORE the reset is initiated so
@@ -2228,7 +2283,13 @@ local function reset_machine(params)
   machine_reset_baseline = machine_reset_count
   herojr_reset_respond_at = nil
   reset_ack_stop_seen = false
+  pending_step_reason, pending_step_start_pc, pending_step_seen_run = nil, nil, false
   clear_temp_step_breakpoints()
+  for _, point in pairs(stops.read) do
+    for _, owner in pairs(point.owners) do
+      if owner.type == "request" then release_stop(point, owner, true) end
+    end
+  end
   if not preserve_herojr_keys then
     keypad_state = {}
     keypad_columns = { 0x3f, 0x3f, 0x3f }
@@ -2262,12 +2323,11 @@ local function reset_machine(params)
     -- asserted line is sampled; debugger points are disabled across that
     -- window so no stale-boot stop leaks into the post-reset event stream
     -- (and a tight stale-boot breakpoint loop cannot stall the engage).
-    -- They are re-enabled at the release write, which the suspended CPU
+    -- Their saved states return at the release write, which the suspended CPU
     -- cannot outrun: boot code only executes after the release edge is
     -- sampled one frame later. Deterministic both ways in
     -- conformance/tools/reproHerojrResetLoss.js (stopped-reset clause).
-    cpu_debug():bpdisable()
-    cpu_debug():wpdisable()
+    hold_points()
     herojr_reset_release_at = emulated_time_seconds() + 0.040
   else
     manager.machine:soft_reset()
@@ -2592,15 +2652,14 @@ local function poll()
   end
 
   if herojr_reset_release_at and emulated_time_seconds() >= herojr_reset_release_at then
-    -- Re-enable the debugger points BEFORE releasing the button, and only
+    -- Restore surviving debugger points BEFORE releasing the button, and only
     -- release once that succeeded: the CPU is suspended in reset until the
     -- release edge is sampled at the next emulated frame boundary, so this
     -- order can never miss a fresh-boot stop — and should the debugger
     -- ever be unavailable here, the fail-safe is a still-held RESET, never
     -- a session with silently disabled breakpoints.
     if cpu_debug_available() then
-      cpu_debug():bpenable()
-      cpu_debug():wpenable()
+      restore_points()
       herojr_reset_release_at = nil
       set_herojr_reset_field(false)
       -- The deasserted line is only SAMPLED at emulated frame boundaries;
