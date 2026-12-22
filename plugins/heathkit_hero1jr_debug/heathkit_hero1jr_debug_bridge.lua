@@ -844,6 +844,13 @@ end
 
 -- Order across event kinds even when several changes share a frozen timestamp.
 local event_sequence = 0
+local stop_sequence, last_stop = 0, nil
+local function number_stop(payload)
+  stop_sequence = stop_sequence + 1
+  payload.stopSequence = stop_sequence
+  last_stop = payload
+  return payload
+end
 local function broadcast_event(name, payload)
   event_sequence = event_sequence + 1
   local stamped = { event = name, sequence = event_sequence, payload = payload or {}, emulatedTimeSeconds = emulated_time_seconds() }
@@ -967,7 +974,8 @@ local function get_capabilities()
     systemDescription = system_description(),
     sessionToken = os.getenv("HEATHKIT_HERO_SESSION_TOKEN"),
     engineBuild = emu.hero_engine_build and emu.hero_engine_build(),
-    pluginBuild = "hero-bridge-stops7",
+    pluginBuild = "hero-bridge-stops9",
+    stopSequence = stop_sequence,
     inspectMaxBytes = inspect_limit,
     protocolVersion = 1,
     transport = "tcp",
@@ -1625,6 +1633,7 @@ end
 
 -- Flush before the stop, even if a continue is already queued on the socket.
 local function broadcast_stop(payload)
+  number_stop(payload)
   fresh_stop_client = nil
   if payload.owners and #payload.owners > 0 then
     fresh_stop_client = clients[1]
@@ -1693,7 +1702,9 @@ local function list_stops()
       end
     end
   end
-  return { revision = stop_revision, socket = socket_id, points = points }
+  local stopped = debugger_manager().execution_state == "stop"
+  return { revision = stop_revision, socket = socket_id, points = points, stopSequence = stop_sequence,
+    stopped = stopped, stop = stopped and last_stop or nil }
 end
 
 local function acquire_stop(kind, addr, owner)
@@ -2380,7 +2391,7 @@ local handlers = {
     broadcast_stop({ reason = "pause", addr = get_register("pc") })
     return {}
   end,
-  pause_for_setup = function()
+  pause_for_setup = function(params)
     fresh_stop_client = nil
     trace("pause_for_setup request pc=" .. trace_address(get_register("pc")))
     clear_temp_step_breakpoints()
@@ -2390,6 +2401,7 @@ local handlers = {
     debugger_manager().execution_state = "stop"
     emu.pause()
     broadcast_io_changed(true)
+    if params.entry then return number_stop({ reason = "entry", addr = get_register("pc") }) end
     return {}
   end,
   step_in = function()
@@ -2466,6 +2478,9 @@ local function send_response(client, response)
   return sent, result
 end
 
+local guarded = { continue = true, step_in = true, step_over = true, step_out = true,
+  run_for_ms = true, reset_machine = true, set_breakpoint = true, set_read_watchpoint = true }
+
 -- Returns false when the client's socket is no longer writable (the caller
 -- closes and drops it); a torn response line must never stay half-sent.
 local function handle_request(client, line)
@@ -2486,7 +2501,14 @@ local function handle_request(client, line)
   trace("request #" .. tostring(request.id) .. " " .. tostring(request.cmd) .. " pc=" .. trace_address(get_register("pc")))
   trace("handler enter #" .. tostring(request.id) .. " " .. tostring(request.cmd)
     .. " emulated=" .. tostring(emulated_time_seconds()))
-  local success, result = xpcall(function() return handler(request.params or {}) end, debug.traceback)
+  -- The scan, comparison and handler run in this pump without yielding to the CPU.
+  local params = request.params or {}
+  if guarded[request.cmd] and (type(params) ~= "table" or params.expectedStop ~= stop_sequence) then
+    local stopped = debugger_manager().execution_state == "stop"
+    return send_response(client, { id = request.id, ok = false, error = "Stale HERO stop",
+      stopSequence = stop_sequence, stopped = stopped, stop = stopped and last_stop or nil })
+  end
+  local success, result = xpcall(function() return handler(params) end, debug.traceback)
   trace("handler exit #" .. tostring(request.id) .. " " .. tostring(request.cmd)
     .. " success=" .. tostring(success) .. " deferred=" .. tostring(result == DEFER_RESPONSE)
     .. " emulated=" .. tostring(emulated_time_seconds()))
@@ -2695,8 +2717,8 @@ local function poll()
   -- ways in conformance/tools/reproG2j05.ts (queued-continue scenario):
   -- request-first eats a stop 8/8, scan-first reports 8/8. Scanning first is
   -- safe: within one pump no instructions execute, so the scan sees the
-  -- authoritative pre-request state, and a continue serviced afterwards
-  -- simply resumes the just-broadcast stop.
+  -- authoritative pre-request state. A queued resume naming the previous
+  -- stop is refused before its handler can run.
   --
   -- Stop IDENTITY comes from the debugger's own triggered-point state
   -- (device_debug triggered_breakpoint()/triggered_watchpoint() — the same
@@ -2825,7 +2847,8 @@ local function poll()
       pending_reset_ack = nil
       herojr_reset_respond_at = nil
       trace("response #" .. tostring(ack.id) .. " reset_machine ok (deferred until the reset completed)")
-      if not send_response(ack.client, { id = ack.id, ok = true, result = {} }) then
+      if not send_response(ack.client, { id = ack.id, ok = true, result = {}, stopSequence = stop_sequence,
+          stopped = debugger_manager().execution_state == "stop" }) then
         drop_client(ack.client)
       end
     end
