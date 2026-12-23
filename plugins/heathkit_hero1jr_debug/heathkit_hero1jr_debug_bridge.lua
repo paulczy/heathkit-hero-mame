@@ -138,15 +138,6 @@ local function trace_address(addr)
   return "$" .. string.format("%04X", addr & 0xffff)
 end
 
-local function trace_address_list(addresses)
-  local values = {}
-  for addr, _ in pairs(addresses) do
-    values[#values + 1] = trace_address(addr)
-  end
-  table.sort(values)
-  return table.concat(values, ", ")
-end
-
 local key_map = {
   D = { column = 1, bit = 0x01 },
   A = { column = 1, bit = 0x02 },
@@ -343,8 +334,8 @@ local function set_herojr_reset_field(pressed)
 end
 local subscriptions = {}
 local pending_step_reason = nil
-local pending_step_start_pc = nil
-local pending_step_seen_run = false
+local timer_start_pc = nil
+local timer_seen_run = false
 -- reset_machine engage window (HERO Jr panel RESET pulse). Non-nil while
 -- the modeled panel button is held: the EMULATED-time instant at which the
 -- pulse is released. MAME samples ioport fields only at emulated frame
@@ -992,7 +983,7 @@ local function get_capabilities()
     systemDescription = system_description(),
     sessionToken = os.getenv("HEATHKIT_HERO_SESSION_TOKEN"),
     engineBuild = emu.hero_engine_build and emu.hero_engine_build(),
-    pluginBuild = "hero-bridge-sensors1",
+    pluginBuild = "hero-bridge-step1",
     stopSequence = stop_sequence,
     inspectMaxBytes = inspect_limit,
     protocolVersion = 1,
@@ -1191,48 +1182,13 @@ local function stack_return_address()
   return inspect_u16(sp + 1)
 end
 
-local function instruction_length(pc)
-  local opcode = inspect_u8(pc)
-  if (opcode >= 0x20 and opcode <= 0x2f) or opcode == 0x8d then
-    return 2
-  elseif opcode >= 0x60 and opcode <= 0x6f then
-    return 2
-  elseif opcode >= 0x70 and opcode <= 0x7f then
-    return 3
-  elseif opcode >= 0x80 and opcode <= 0x8f then
-    return (opcode == 0x8c or opcode == 0x8e) and 3 or 2
-  elseif opcode >= 0x90 and opcode <= 0xaf then
-    return 2
-  elseif opcode >= 0xb0 and opcode <= 0xbf then
-    return 3
-  elseif opcode >= 0xc0 and opcode <= 0xcf then
-    return opcode == 0xce and 3 or 2
-  elseif opcode >= 0xd0 and opcode <= 0xef then
-    return 2
-  elseif opcode >= 0xf0 and opcode <= 0xff then
-    return 3
-  end
-
-  return 1
-end
-
-local function step_in_targets()
-  local pc = get_register("pc") & 0xffff
-  return { pc }
-end
-
-local function step_over_targets()
+-- Until call-depth tracking is available, calls still use a return point.
+local function step_over_target()
   local pc = get_register("pc") & 0xffff
   local opcode = inspect_u8(pc)
   if opcode == 0x8d or opcode == 0xad or opcode == 0xbd then
-    return { (pc + instruction_length(pc)) & 0xffff }
+    return (pc + (opcode == 0xbd and 3 or 2)) & 0xffff
   end
-
-  return step_in_targets()
-end
-
-local function step_out_targets()
-  return { stack_return_address() }
 end
 
 local function write_keypad_column(column)
@@ -1669,7 +1625,7 @@ end
 local function broadcast_stop(payload)
   number_stop(payload)
   fresh_stop_client = nil
-  if payload.owners and #payload.owners > 0 then
+  if payload.dispatch or (payload.owners and #payload.owners > 0) then
     fresh_stop_client = clients[1]
     local function check_owners(cause)
       for _, owner in ipairs(cause.owners or {}) do
@@ -1809,7 +1765,11 @@ local function stop_handler(kind, setting)
   end
 end
 
-local function clear_temp_step_breakpoints()
+local function cancel_step()
+  if pending_step_reason == "step" and not next(temp_step_breakpoints) then
+    cpu_debug():hero_arm(0)
+  end
+  pending_step_reason, timer_start_pc, timer_seen_run = nil, nil, false
   for index, owner in pairs(temp_step_breakpoints) do
     release_stop(by_index.execution[index], owner)
   end
@@ -1819,8 +1779,7 @@ end
 -- The pump runs outside CPU memory accesses. Native clear detaches the tap
 -- here, without changing execution state or using the stopped-only RPC.
 release_client_stops = function(socket)
-  pending_step_reason, pending_step_start_pc, pending_step_seen_run = nil, nil, false
-  clear_temp_step_breakpoints()
+  cancel_step()
   for _, addresses in pairs(stops) do
     for _, point in pairs(addresses) do
       for _, owner in pairs(point.owners) do
@@ -1830,29 +1789,20 @@ release_client_stops = function(socket)
   end
 end
 
-local function run_to_step_targets(targets)
-  clear_temp_step_breakpoints()
-  pending_step_reason = "step"
-  pending_step_start_pc = get_register("pc")
-  pending_step_seen_run = false
-
-  local unique = {}
-  for _, target in ipairs(targets) do
-    local addr = target & 0xffff
-    if not unique[addr] then
-      unique[addr] = true
-    end
-  end
-
+local function start_step(target)
+  cancel_step()
   step_id = step_id + 1
-  local owner = { socket = socket_id, type = "temporary", id = tostring(step_id) }
-  for addr, _ in pairs(unique) do
-    local point = acquire_stop("execution", addr, owner)
+  if target then
+    local owner = { socket = socket_id, type = "temporary", id = tostring(step_id) }
+    local point = acquire_stop("execution", target, owner)
     temp_step_breakpoints[point.index] = owner
+  else
+    assert(cpu_debug():hero_arm(step_id), "HERO dispatch step requires a stopped CPU")
   end
-  trace("step targets reason=" .. tostring(pending_step_reason) .. " start_pc=" .. trace_address(pending_step_start_pc or 0) .. " targets=" .. trace_address_list(unique))
+  pending_step_reason = "step"
   emu.unpause()
   cpu_debug():go()
+  return { operation = step_id }
 end
 
 local function set_jr_sensor(name, value)
@@ -2333,8 +2283,7 @@ local function reset_machine(params)
   machine_reset_baseline = machine_reset_count
   herojr_reset_respond_at = nil
   reset_ack_stop_seen = false
-  pending_step_reason, pending_step_start_pc, pending_step_seen_run = nil, nil, false
-  clear_temp_step_breakpoints()
+  cancel_step()
   for _, point in pairs(stops.read) do
     for _, owner in pairs(point.owners) do
       if owner.type == "request" then release_stop(point, owner, true) end
@@ -2408,8 +2357,14 @@ local function report_halt(read, execution, pause)
       breakpoint = execution.index, owners = describe_point(execution).owners }
   end
   if pause then causes[#causes + 1] = { reason = "pause", addr = pc } end
-  if pending_step_reason and (#causes > 0 or temp or pending_step_seen_run or pc ~= pending_step_start_pc) then
-    local step = { reason = pending_step_reason, addr = pc }
+  local dispatch
+  if pending_step_reason == "step" and not next(temp_step_breakpoints) then
+    dispatch = cpu_debug():hero_step_result()
+    if dispatch and dispatch.id ~= step_id then dispatch = nil end
+  end
+  local timed = pending_step_reason == "runFor" and (timer_seen_run or pc ~= timer_start_pc)
+  if pending_step_reason and (#causes > 0 or temp or dispatch or timed) then
+    local step = { reason = pending_step_reason, addr = pc, dispatch = dispatch }
     if temp then
       step.breakpoint, step.owners = execution.index, { temp }
     elseif next(temp_step_breakpoints) then
@@ -2429,8 +2384,7 @@ local function report_halt(read, execution, pause)
   emu.pause()
   last_stop_pc = pc
   if not pause then reset_ack_stop_seen = true end
-  pending_step_reason, pending_step_start_pc, pending_step_seen_run = nil, nil, false
-  clear_temp_step_breakpoints()
+  cancel_step()
   if read then
     for _, owner in ipairs(primary.owners) do
       if owner.type == "request" then release_stop(read, owner) end
@@ -2458,10 +2412,7 @@ local handlers = {
   clear_read_watchpoint = stop_handler("read", false),
   continue = function()
     trace("continue request pc=" .. trace_address(get_register("pc")))
-    clear_temp_step_breakpoints()
-    pending_step_reason = nil
-    pending_step_start_pc = nil
-    pending_step_seen_run = false
+    cancel_step()
     emu.unpause()
     cpu_debug():go()
     return {}
@@ -2479,10 +2430,7 @@ local handlers = {
   pause_for_setup = function(params)
     fresh_stop_client = nil
     trace("pause_for_setup request pc=" .. trace_address(get_register("pc")))
-    clear_temp_step_breakpoints()
-    pending_step_reason = nil
-    pending_step_start_pc = nil
-    pending_step_seen_run = false
+    cancel_step()
     debugger_manager().execution_state = "stop"
     emu.pause()
     broadcast_io_changed(true)
@@ -2491,18 +2439,15 @@ local handlers = {
   end,
   step_in = function()
     focus_maincpu_debugger()
-    run_to_step_targets(step_in_targets())
-    return {}
+    return start_step()
   end,
   step_over = function()
     focus_maincpu_debugger()
-    run_to_step_targets(step_over_targets())
-    return {}
+    return start_step(step_over_target())
   end,
   step_out = function()
     focus_maincpu_debugger()
-    run_to_step_targets(step_out_targets())
-    return {}
+    return start_step(stack_return_address())
   end,
   -- Resume for an exact emulated duration, then stop with a `stopped`
   -- event (reason "runFor"). The MAME debugger's gtime command provides
@@ -2517,10 +2462,10 @@ local handlers = {
     end
     trace("run_for_ms request ms=" .. tostring(ms) .. " pc=" .. trace_address(get_register("pc")))
     focus_maincpu_debugger()
-    clear_temp_step_breakpoints()
+    cancel_step()
     pending_step_reason = "runFor"
-    pending_step_start_pc = get_register("pc")
-    pending_step_seen_run = false
+    timer_start_pc = get_register("pc")
+    timer_seen_run = false
     emu.unpause()
     debugger_manager():command("gtime " .. tostring(ms))
     return {}
@@ -2838,8 +2783,8 @@ local function poll()
       report_halt(read, execution, false)
     end
   elseif manager.machine.debugger and manager.machine.debugger.execution_state == "run" then
-    if pending_step_reason then
-      pending_step_seen_run = true
+    if pending_step_reason == "runFor" then
+      timer_seen_run = true
     end
     last_stop_pc = nil
   end
@@ -2927,13 +2872,13 @@ local function poll()
   -- AFTER this pump's scan already happened; when requests were serviced
   -- first, the same pump's run branch did this. Without it, a sub-frame
   -- gtime window (run_for_ms shorter than the next pump — G1J-09's 5 ms UIP
-  -- landings) expires with pending_step_seen_run still false and a landing
+  -- landings) expires with timer_seen_run still false and a landing
   -- PC equal to the start PC (tight RTC poll loop), so the runFor stop is
   -- never broadcast and the auto-resume runs away (gate
   -- conformance-2026-07-10T16-06-09Z, both G1J-09 subtests).
   if manager.machine.debugger and manager.machine.debugger.execution_state == "run" then
-    if pending_step_reason then
-      pending_step_seen_run = true
+    if pending_step_reason == "runFor" then
+      timer_seen_run = true
     end
     last_stop_pc = nil
   end

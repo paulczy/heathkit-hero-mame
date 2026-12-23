@@ -414,6 +414,28 @@ void lua_engine::initialize_debug(sol::table &emu)
 				dev.single_step(steps);
 			});
 	device_debug_type.set_function("go", &device_debug::go);
+	device_debug_type.set_function("hero_arm", &device_debug::hero_arm);
+	device_debug_type.set_function("hero_step_result",
+			[this] (device_debug &dev) -> sol::object
+			{
+				auto const &step = dev.hero_result();
+				if (!step.ready)
+					return sol::make_object(sol(), sol::nil);
+				sol::table result = sol().create_table();
+				result["id"] = step.id;
+				result["site"] = step.site;
+				result["before"] = step.before;
+				result["serial"] = step.serial;
+				result["boundary"] = step.boundary;
+				result["waiting"] = step.waiting;
+				result["interrupt"] = step.interrupt;
+				if (step.serial != step.before)
+				{
+					result["pc"] = step.pc;
+					result["opcode"] = step.opcode;
+				}
+				return result;
+			});
 	device_debug_type.set_function("bpset",
 			[] (device_debug &dev, offs_t address, char const *cond, char const *act)
 			{

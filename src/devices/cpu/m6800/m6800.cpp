@@ -451,6 +451,8 @@ void m6800_cpu_device::enter_interrupt(const char *message, u16 irq_vector)
 	int cycles_to_eat = 0;
 
 	LOGIRQ("Take %s interrupt\n", message);
+	if (debugger_enabled())
+		debug()->hero_interrupt();
 
 	if (m_wai_state & M6800_WAI)
 	{
@@ -628,6 +630,8 @@ void m6800_cpu_device::execute_one()
 	pPPC = pPC;
 	debugger_instruction_hook(PCD);
 	u8 ireg = M_RDOP(PCD);
+	if (debugger_enabled())
+		debug()->hero_dispatch(PCD, ireg);
 	PC++;
 	(this->*m_insn[ireg])();
 	increment_counter(m_cycles[ireg]);

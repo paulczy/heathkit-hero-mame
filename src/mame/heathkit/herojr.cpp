@@ -955,7 +955,7 @@ void herojr_state::mem_map(address_map &map)
 	map(0xd841, 0xd841).rw(FUNC(herojr_state::u215_speech_power_r), FUNC(herojr_state::u215_speech_power_w));
 	map(0xd842, 0xd842).rw(FUNC(herojr_state::u215_speech_control_r), FUNC(herojr_state::u215_speech_control_w));
 	map(0xd843, 0xd843).rw(FUNC(herojr_state::u215_sonar_echo_r), FUNC(herojr_state::u215_sonar_echo_w));
-	// JR-TM p. 26 leaves $D860-$D87F unassigned. No host controls on the bus.
+	// JR-TM p. 26 does not document $D860-$D87F. This model leaves it unassigned.
 	map(0xd880, 0xdfff).rw(FUNC(herojr_state::rs232_r), FUNC(herojr_state::rs232_w));
 
 	map(0x8000, 0xd7ff).rom().region("maincpu", 0);
@@ -1219,9 +1219,7 @@ void herojr_state::emit_wheel_pulse()
 	if (m_wheel_travel_accum >= 146)
 	{
 		m_wheel_travel_accum -= 146;
-		m_sonar_distance_sample = m_drive_direction
-			? std::min<u8>(96, m_sonar_distance_sample + 1)
-			: std::max<u8>(1, m_sonar_distance_sample - 1);
+		m_sonar_distance_sample = std::clamp(int(m_sonar_distance_sample) + (m_drive_direction ? 1 : -1), 0, 255);
 		m_sonar_distance_output = m_sonar_distance_sample;
 	}
 }

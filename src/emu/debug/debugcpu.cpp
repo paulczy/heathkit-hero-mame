@@ -518,6 +518,8 @@ device_debug::device_debug(device_t &device)
 	, m_track_mem(false)
 {
 	memset(m_pc_history, 0, sizeof(m_pc_history));
+	std::string_view const system(device.machine().system().name);
+	m_hero_cpu = (system == "hero1" || system == "herojr") && std::string_view(device.tag()) == ":maincpu";
 
 	// find out which interfaces we have to work with
 	device.interface(m_exec);
@@ -853,6 +855,54 @@ void device_debug::privilege_hook()
 
 
 //-------------------------------------------------
+//  HERO dispatch observation (debug-only)
+//-------------------------------------------------
+
+bool device_debug::hero_arm(u64 id)
+{
+	if (!m_hero_cpu)
+		return false;
+	auto &cpu = m_device.machine().debugger().cpu();
+	if (id && (m_hero_armed || !cpu.is_stopped()))
+		return false;
+	m_hero_armed = bool(id);
+	if (id)
+	{
+		m_hero_step = {};
+		m_hero_step.id = id;
+		m_hero_step.before = m_hero_serial;
+		m_hero_step.site = !cpu.within_instruction_hook() ? "timeslice" : m_was_waiting ? "wait" : "hook";
+		compute_debug_flags();
+	}
+	return true;
+}
+
+void device_debug::hero_dispatch(offs_t pc, u8 opcode)
+{
+	if (!m_hero_cpu)
+		return;
+	++m_hero_serial;
+	if (m_hero_armed)
+	{
+		m_hero_step.pc = pc;
+		m_hero_step.opcode = opcode;
+	}
+}
+
+void device_debug::hero_boundary(offs_t pc, bool waiting)
+{
+	if (!m_hero_armed || (m_hero_serial == m_hero_step.before && !m_hero_step.interrupt && !waiting))
+		return;
+	m_hero_step.serial = m_hero_serial;
+	m_hero_step.boundary = pc;
+	m_hero_step.waiting = waiting;
+	m_hero_step.ready = true;
+	m_hero_armed = false;
+	m_device.machine().debugger().cpu().set_execution_stopped();
+}
+
+
+//-------------------------------------------------
 //  instruction_hook - called by the CPU cores
 //  before executing each instruction
 //-------------------------------------------------
@@ -949,6 +999,11 @@ void device_debug::instruction_hook(offs_t curpc)
 		}
 	}
 
+	// A HERO bus watchpoint may already have stopped the debugger during
+	// the preceding opcode. Still evaluate the real point at this fetch.
+	if (m_hero_cpu && debugcpu.is_stopped() && m_triggered_watchpoint && (m_flags & DEBUG_FLAG_LIVE_BP))
+		breakpoint_check(curpc);
+
 	// handle breakpoints
 	if (!debugcpu.is_stopped() && (m_flags & (DEBUG_FLAG_STOP_TIME | DEBUG_FLAG_STOP_PC | DEBUG_FLAG_LIVE_BP | DEBUG_FLAG_LIVE_RP)) != 0)
 	{
@@ -978,6 +1033,8 @@ void device_debug::instruction_hook(offs_t curpc)
 				registerpoint_check();
 		}
 	}
+
+	hero_boundary(curpc, false);
 
 	// if we are supposed to halt, do it now
 	if (debugcpu.is_stopped())
@@ -1021,6 +1078,9 @@ void device_debug::wait_hook()
 		else if ((m_flags & DEBUG_FLAG_LIVE_RP) != 0)
 			registerpoint_check();
 	}
+
+	if (m_hero_armed)
+		hero_boundary(m_state->pc(), true);
 
 	// if we are supposed to halt, do it now
 	if (debugcpu.is_stopped())
@@ -1857,8 +1917,8 @@ void device_debug::compute_debug_flags()
 	if ((m_flags & DEBUG_FLAG_OBSERVING) == 0 || machine.scheduled_event_pending() || machine.save_or_load_pending())
 		return;
 
-	// if we're stopped, keep calling the hook
-	if (debugcpu.is_stopped())
+	// Keep an armed step observable across timeslices.
+	if (debugcpu.is_stopped() || m_hero_armed)
 		machine.debug_flags |= DEBUG_FLAG_CALL_HOOK;
 
 	// if we're tracking history, or we're hooked, or stepping, or stopping at a breakpoint

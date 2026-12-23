@@ -65,6 +65,21 @@ public:
 	void suspend(bool suspend = true);
 	bool suspended() const { return ((m_flags & DEBUG_FLAG_SUSPENDED) != 0); }
 
+	// HERO 6808. A dispatch is observed at fetch and confirmed at the next
+	// architectural boundary, even if the opcode handler has not returned.
+	struct hero_step
+	{
+		u64 id = 0, before = 0, serial = 0;
+		offs_t pc = 0, boundary = 0;
+		u8 opcode = 0;
+		char const *site = nullptr;
+		bool interrupt = false, waiting = false, ready = false;
+	};
+	bool hero_arm(u64 id);
+	void hero_dispatch(offs_t pc, u8 opcode);
+	void hero_interrupt() { if (m_hero_armed) m_hero_step.interrupt = true; }
+	hero_step const &hero_result() const { return m_hero_step; }
+
 	// single stepping
 	void single_step(int numsteps = 1);
 	void single_step_over(int numsteps = 1);
@@ -190,6 +205,12 @@ private:
 	// global state
 	u32                         m_flags;                // debugging flags for this CPU
 	std::unique_ptr<symbol_table> m_symtable;           // symbol table for expression evaluation
+
+	bool                    m_hero_cpu = false;
+	bool                    m_hero_armed = false;
+	u64                     m_hero_serial = 0;
+	hero_step               m_hero_step;
+	void hero_boundary(offs_t pc, bool waiting);
 
 	// stepping information
 	offs_t                  m_stepaddr;                 // step target address for DEBUG_FLAG_STEPPING_OVER or DEBUG_FLAG_STEPPING_BRANCH
