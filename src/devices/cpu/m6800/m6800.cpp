@@ -238,7 +238,12 @@ const u8 m6800_cpu_device::flags8d[256]= /* decrement */
 #define IDXWORD(w) {INDEXED;w.d=RM16(EAD);}
 
 /* Macros for branch instructions */
-#define BRANCH(f) {IMMBYTE(t);if(f){PC+=SIGNED(t);}}
+#define BRANCH(f) do { \
+	IMMBYTE(t); \
+	bool const taken = bool(f); \
+	if (debugger_enabled()) debug()->hero_branch(taken); \
+	if (taken) PC += SIGNED(t); \
+} while (false)
 #define NXORV  ((CC&0x08)^((CC&0x02)<<2))
 #define NXORC  ((CC&0x08)^((CC&0x01)<<3))
 

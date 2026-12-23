@@ -865,6 +865,7 @@ bool device_debug::hero_arm(u64 id)
 	auto &cpu = m_device.machine().debugger().cpu();
 	if (id && (m_hero_armed || !cpu.is_stopped()))
 		return false;
+	m_hero_resume_pc.reset();
 	m_hero_armed = bool(id);
 	if (id)
 	{
@@ -875,6 +876,15 @@ bool device_debug::hero_arm(u64 id)
 		compute_debug_flags();
 	}
 	return true;
+}
+
+// A visible timeslice stop precedes the first breakpoint check. A hook
+// stop resumes past that check already, even for a branch back to itself.
+void device_debug::hero_resume(offs_t pc)
+{
+	auto &cpu = m_device.machine().debugger().cpu();
+	if (m_hero_cpu && cpu.is_stopped() && !cpu.within_instruction_hook())
+		m_hero_resume_pc = pc;
 }
 
 void device_debug::hero_dispatch(offs_t pc, u8 opcode)
@@ -999,6 +1009,8 @@ void device_debug::instruction_hook(offs_t curpc)
 		}
 	}
 
+	bool const resumed = m_hero_cpu && std::exchange(m_hero_resume_pc, std::nullopt) == curpc;
+
 	// A HERO bus watchpoint may already have stopped the debugger during
 	// the preceding opcode. Still evaluate the real point at this fetch.
 	if (m_hero_cpu && debugcpu.is_stopped() && m_triggered_watchpoint && (m_flags & DEBUG_FLAG_LIVE_BP))
@@ -1027,7 +1039,7 @@ void device_debug::instruction_hook(offs_t curpc)
 		// check for execution breakpoints
 		else
 		{
-			if ((m_flags & DEBUG_FLAG_LIVE_BP) != 0)
+			if (!resumed && (m_flags & DEBUG_FLAG_LIVE_BP) != 0)
 				breakpoint_check(curpc);
 			if ((m_flags & DEBUG_FLAG_LIVE_RP) != 0)
 				registerpoint_check();
@@ -1079,6 +1091,7 @@ void device_debug::wait_hook()
 			registerpoint_check();
 	}
 
+	m_hero_resume_pc.reset();
 	if (m_hero_armed)
 		hero_boundary(m_state->pc(), true);
 

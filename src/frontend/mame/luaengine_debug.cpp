@@ -415,6 +415,8 @@ void lua_engine::initialize_debug(sol::table &emu)
 			});
 	device_debug_type.set_function("go", &device_debug::go);
 	device_debug_type.set_function("hero_arm", &device_debug::hero_arm);
+	device_debug_type.set_function("hero_resume", &device_debug::hero_resume);
+	device_debug_type.set_function("hero_armed_id", &device_debug::hero_armed_id);
 	device_debug_type.set_function("hero_step_result",
 			[this] (device_debug &dev) -> sol::object
 			{
@@ -433,6 +435,8 @@ void lua_engine::initialize_debug(sol::table &emu)
 				{
 					result["pc"] = step.pc;
 					result["opcode"] = step.opcode;
+					if (step.taken)
+						result["taken"] = *step.taken;
 				}
 				return result;
 			});

@@ -983,7 +983,7 @@ local function get_capabilities()
     systemDescription = system_description(),
     sessionToken = os.getenv("HEATHKIT_HERO_SESSION_TOKEN"),
     engineBuild = emu.hero_engine_build and emu.hero_engine_build(),
-    pluginBuild = "hero-bridge-step1",
+    pluginBuild = "hero-bridge-step3",
     stopSequence = stop_sequence,
     inspectMaxBytes = inspect_limit,
     protocolVersion = 1,
@@ -1697,7 +1697,9 @@ local function list_stops()
     end
   end
   local stopped = debugger_manager().execution_state == "stop"
+  local armed = cpu_debug():hero_armed_id()
   return { revision = stop_revision, socket = socket_id, points = points, stopSequence = stop_sequence,
+    armedDispatch = armed ~= 0 and armed or nil,
     stopped = stopped, stop = stopped and last_stop or nil }
 end
 
@@ -1766,9 +1768,8 @@ local function stop_handler(kind, setting)
 end
 
 local function cancel_step()
-  if pending_step_reason == "step" and not next(temp_step_breakpoints) then
-    cpu_debug():hero_arm(0)
-  end
+  local main = cpu()
+  if main and main.debug then main.debug:hero_arm(0) end
   pending_step_reason, timer_start_pc, timer_seen_run = nil, nil, false
   for index, owner in pairs(temp_step_breakpoints) do
     release_stop(by_index.execution[index], owner)
@@ -1789,6 +1790,14 @@ release_client_stops = function(socket)
   end
 end
 
+local function resume()
+  if visible_socket == socket_id and last_stop then
+    cpu_debug():hero_resume(get_register("pc"))
+  end
+  emu.unpause()
+  cpu_debug():go()
+end
+
 local function start_step(target)
   cancel_step()
   step_id = step_id + 1
@@ -1800,8 +1809,7 @@ local function start_step(target)
     assert(cpu_debug():hero_arm(step_id), "HERO dispatch step requires a stopped CPU")
   end
   pending_step_reason = "step"
-  emu.unpause()
-  cpu_debug():go()
+  resume()
   return { operation = step_id }
 end
 
@@ -2413,8 +2421,7 @@ local handlers = {
   continue = function()
     trace("continue request pc=" .. trace_address(get_register("pc")))
     cancel_step()
-    emu.unpause()
-    cpu_debug():go()
+    resume()
     return {}
   end,
   pause = function(params)

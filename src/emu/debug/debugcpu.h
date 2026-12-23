@@ -13,6 +13,7 @@
 
 #pragma once
 
+#include <optional>
 #include <set>
 #include <utility>
 
@@ -73,11 +74,15 @@ public:
 		offs_t pc = 0, boundary = 0;
 		u8 opcode = 0;
 		char const *site = nullptr;
+		std::optional<bool> taken;
 		bool interrupt = false, waiting = false, ready = false;
 	};
 	bool hero_arm(u64 id);
+	u64 hero_armed_id() const { return m_hero_armed ? m_hero_step.id : 0; }
+	void hero_resume(offs_t pc);
+	void hero_branch(bool taken) { if (m_hero_armed) m_hero_step.taken = taken; }
 	void hero_dispatch(offs_t pc, u8 opcode);
-	void hero_interrupt() { if (m_hero_armed) m_hero_step.interrupt = true; }
+	void hero_interrupt() { m_hero_resume_pc.reset(); if (m_hero_armed) m_hero_step.interrupt = true; }
 	hero_step const &hero_result() const { return m_hero_step; }
 
 	// single stepping
@@ -208,6 +213,7 @@ private:
 
 	bool                    m_hero_cpu = false;
 	bool                    m_hero_armed = false;
+	std::optional<offs_t>   m_hero_resume_pc;
 	u64                     m_hero_serial = 0;
 	hero_step               m_hero_step;
 	void hero_boundary(offs_t pc, bool waiting);
