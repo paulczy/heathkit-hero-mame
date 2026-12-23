@@ -77,7 +77,6 @@ local herojr_initial_sleep = os.getenv("HEATHKIT_HEROJR_INITIAL_SLEEP") == "1"
 local autostart_monitor_pending = autostart_monitor
 local herojr_initial_sleep_pending = herojr_initial_sleep
 local sensor_base = 0xd100
-local herojr_sensor_base = 0xd860
 local keypad_base = 0xd104
 local keypad_end = 0xd106
 local server = nil
@@ -896,6 +895,25 @@ local function hero1_hardware_capabilities()
   }
 end
 
+local jr_inputs = {
+  lightLevel = { port = ":HOST_LIGHT", output = "herojr_light_level", default = 50, unit = "ADC count" },
+  soundLevel = { port = ":HOST_SOUND", output = "herojr_sound_level", default = 0, unit = "ADC count" },
+  sonarDistanceInches = { port = ":HOST_SONAR", output = "herojr_sonar_distance", default = 48, unit = "inches" },
+  motionDetected = { port = ":HOST_MOTION", output = "herojr_motion_detector", default = false }
+}
+
+local function jr_sensor_descriptors()
+  local sensors = {}
+  for name, input in pairs(jr_inputs) do
+    local descriptor = { type = "boolean", default = input.default, readback = "common.sensors." .. name }
+    if input.unit then
+      descriptor.type, descriptor.min, descriptor.max, descriptor.unit = "integer", 0, 255, input.unit
+    end
+    sensors[name] = descriptor
+  end
+  return sensors
+end
+
 local function herojr_hardware_capabilities()
   -- Socket population follows the launched configuration (-ramsize): the
   -- driver publishes top-of-populated-RAM as herojr_ram_top ($07FF stock 2K
@@ -920,6 +938,7 @@ local function herojr_hardware_capabilities()
       u206 = { startAddress = 0x6000, endAddress = 0x7fff, kind = "cartridgeRom", slot = "cartslot" },
       monitorRom = { startAddress = 0x8000, endAddress = 0xffff, ioHoleStart = 0xd800, ioHoleEnd = 0xdfff }
     },
+    hostSensors = jr_sensor_descriptors(),
     io = { rtc = 0xd810, u214 = 0xd820, u215 = 0xd840, rs232 = 0xd880 },
     cartridge = { startAddress = 0x6000, endAddress = 0x7fff, size = 0x2000, slot = "cartslot", banking = "unsupported" },
     debugAddresses = {
@@ -934,7 +953,6 @@ local function herojr_hardware_capabilities()
       control = 0xd841,
       speechStatus = 0xd842,
       sonarEchoStatus = 0xd843,
-      sensorBase = herojr_sensor_base,
       rs232Data = 0xd880
     },
     display = {
@@ -974,7 +992,7 @@ local function get_capabilities()
     systemDescription = system_description(),
     sessionToken = os.getenv("HEATHKIT_HERO_SESSION_TOKEN"),
     engineBuild = emu.hero_engine_build and emu.hero_engine_build(),
-    pluginBuild = "hero-bridge-stops11",
+    pluginBuild = "hero-bridge-sensors1",
     stopSequence = stop_sequence,
     inspectMaxBytes = inspect_limit,
     protocolVersion = 1,
@@ -1241,6 +1259,17 @@ local function sonar_count_byte_from_inches(value)
   return count_byte
 end
 
+local function read_jr_input(input)
+  local output = manager.machine.output
+  -- get_value alone returns zero for a missing output.
+  if output:name_to_id(input.output) == 0 then
+    error("Missing HERO Jr output " .. input.output)
+  end
+  local value = output:get_value(input.output)
+  if type(input.default) == "boolean" then return value ~= 0 end
+  return value
+end
+
 local function get_io_state()
   local output = manager.machine.output
   local function output_value(name)
@@ -1298,14 +1327,17 @@ local function get_io_state()
   local herojr_d841 = prefix == "herojr" and herojr_d841_snapshot(herojr_driven) or 0
   local herojr_d842 = prefix == "herojr" and herojr_d842_snapshot(port_prefix, speech_prefix) or 0
   local herojr_d843 = prefix == "herojr" and inspect_u8(0xd843) or 0
-  local herojr_motion_detector = output_value(prefix .. "_motion_detector")
+  local sensors = sensor_state
+  if prefix == "herojr" then
+    sensors = {}
+    for name, input in pairs(jr_inputs) do sensors[name] = read_jr_input(input) end
+  end
   local herojr_wheel_feedback = output_value(prefix .. "_wheel_feedback")
   local herojr_drive_activity = output_value(prefix .. "_drive_activity")
   local herojr_rtc_sqw = output_value(prefix .. "_rtc_sqw")
   local herojr_adc_sample = output_value(prefix .. "_adc_sample")
   local herojr_adc_output = output_value(prefix .. "_adc_output")
   local herojr_sonar_echo = output_value(prefix .. "_sonar_echo")
-  local herojr_sonar_distance = output_value(prefix .. "_sonar_distance")
   local herojr_sonar_init_time_us = output_value(prefix .. "_sonar_init_time_us")
   local herojr_sonar_echo_time_us = output_value(prefix .. "_sonar_echo_time_us")
   -- G2J-08 power model outputs: green LED = modeled Vcc (the U222 sleep
@@ -1363,10 +1395,10 @@ local function get_io_state()
         digits = digits
       },
       sensors = {
-        sonarDistanceInches = sensor_state.sonarDistanceInches,
-        lightLevel = sensor_state.lightLevel,
-        soundLevel = sensor_state.soundLevel,
-        motionDetected = prefix == "herojr" and herojr_motion_detector ~= 0 or sensor_state.motionDetected
+        sonarDistanceInches = sensors.sonarDistanceInches,
+        lightLevel = sensors.lightLevel,
+        soundLevel = sensors.soundLevel,
+        motionDetected = sensors.motionDetected
       },
       speech = {
         phoneme = output_value(speech_prefix .. "phoneme"),
@@ -1526,7 +1558,9 @@ local function get_io_state()
         adcSample = herojr_adc_sample,
         adcClock = pb5,
         sonarBlanking = pb5,
-        sonarDistanceInches = herojr_sonar_distance,
+        lightLevel = sensors.lightLevel,
+        soundLevel = sensors.soundLevel,
+        sonarDistanceInches = sensors.sonarDistanceInches,
         sonarEcho = herojr_sonar_echo,
         sonarEchoStatus = (herojr_d843 >> 7) & 0x01,
         sonarInit = (herojr_d823 >> 3) & 0x01,
@@ -1535,7 +1569,7 @@ local function get_io_state()
         -- sub-bridge-latency delays cannot be resolved from the host side.
         sonarInitTimeUs = herojr_sonar_init_time_us,
         sonarEchoTimeUs = herojr_sonar_echo_time_us,
-        motionDetected = herojr_motion_detector,
+        motionDetected = sensors.motionDetected and 1 or 0,
         motionStatus = (herojr_d821 >> 7) & 0x01
       }
     }
@@ -1821,41 +1855,42 @@ local function run_to_step_targets(targets)
   cpu_debug():go()
 end
 
+local function set_jr_sensor(name, value)
+  local input = assert(jr_inputs[name], "Unknown HERO Jr sensor: " .. tostring(name))
+  local data = value
+  if type(input.default) == "boolean" then
+    assert(type(value) == "boolean", name .. " requires a boolean")
+    data = value and 1 or 0
+  else
+    assert(type(value) == "number" and value >= 0 and value <= 255 and value % 1 == 0,
+      name .. " requires an integer from 0 to 255")
+  end
+  local port = assert(manager.machine.ioport.ports[input.port], "Missing HERO Jr port " .. input.port)
+  -- MAME suppresses identical output writes. Strobe even zero and repeats:
+  -- the wheels may have moved the target since the last host request.
+  port:write(data, 0x1ff)
+  port:write(data | 0x100, 0x1ff)
+  local applied = read_jr_input(input)
+  assert(applied == value, "HERO Jr did not apply " .. name)
+  broadcast_event("mutation", { command = "set_sensor", name = name })
+  broadcast_io_changed(true)
+  return { name = name, value = applied }
+end
+
 local function set_sensor(params)
   local name = assert(params.name, "set_sensor requires name")
+  if system_name() == "herojr" then return set_jr_sensor(name, params.value) end
   sensor_state[name] = params.value
   if name == "sonarDistanceInches" then
-    if system_name() == "hero1" then
-      -- Aperture only. The $D100 write latches the counter byte and raises
-      -- the ROM-visible sonar interrupt; the firmware ISR alone produces
-      -- the readings RAM state ($0010 hit count, $0011 reading) — the
-      -- bridge never writes those addresses (G1H-06).
-      write_u8(sensor_base + 0x00, sonar_count_byte_from_inches(params.value))
-    elseif system_name() == "herojr" then
-      write_u8(herojr_sensor_base + 0x02, tonumber(params.value) or 0)
-    end
+    -- The $D100 latch raises the ROM-visible interrupt. Only the firmware
+    -- ISR produces the hit count and reading at $0010/$0011 (G1H-06).
+    write_u8(sensor_base + 0x00, sonar_count_byte_from_inches(params.value))
   elseif name == "lightLevel" then
-    if system_name() == "herojr" then
-      write_u8(herojr_sensor_base + 0x00, tonumber(params.value) or 0)
-    else
-      write_u8(sensor_base + 0x01, tonumber(params.value) or 0)
-    end
+    write_u8(sensor_base + 0x01, tonumber(params.value) or 0)
   elseif name == "soundLevel" then
-    if system_name() == "herojr" then
-      write_u8(herojr_sensor_base + 0x01, tonumber(params.value) or 0)
-    else
-      write_u8(sensor_base + 0x02, tonumber(params.value) or 0)
-    end
+    write_u8(sensor_base + 0x02, tonumber(params.value) or 0)
   elseif name == "motionDetected" then
-    if system_name() == "herojr" then
-      if params.value then
-        write_u8(herojr_sensor_base + 0x03, 1)
-      else
-        write_u8(herojr_sensor_base + 0x03, 0)
-      end
-    else
-      write_u8(sensor_base + 0x03, params.value and 1 or 0)
-    end
+    write_u8(sensor_base + 0x03, params.value and 1 or 0)
   elseif name == "pendantPort" then
     write_pendant_port(params.value)
   elseif name == "pendantFunction" then
@@ -2325,12 +2360,10 @@ local function reset_machine(params)
     end
   end
   if system_name() == "herojr" then
-    sensor_state.motionDetected = false
     set_herojr_reset_field(false)
     if not set_herojr_reset_field(true) then
       error("reset_machine requires HERO Jr RESET input")
     end
-    write_u8(herojr_sensor_base + 0x03, 0)
     -- Hold the modeled panel button for 40 ms of EMULATED time (>= two
     -- ioport frame_update samples at 60 Hz; a human press holds far
     -- longer), then release in the pump. Until the release, the machine

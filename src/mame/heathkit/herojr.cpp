@@ -137,9 +137,6 @@ public:
 		m_u215(*this, "u215"),
 		m_votrax(*this, "votrax"),
 		m_keypad_rows(*this, "KEY%u", 0U),
-		m_light_level(*this, "LIGHT"),
-		m_sound_level(*this, "SOUND"),
-		m_sonar_distance(*this, "SONAR"),
 		m_sleep_norm(*this, "SLEEP_NORM"),
 		m_sw201(*this, "SW201"),
 		m_speech_phoneme(*this, "herojr_speech_phoneme"),
@@ -151,6 +148,8 @@ public:
 		m_adc_sample(*this, "herojr_adc_sample"),
 		m_adc_output(*this, "herojr_adc_output"),
 		m_sonar_echo(*this, "herojr_sonar_echo"),
+		m_light_output(*this, "herojr_light_level"),
+		m_sound_output(*this, "herojr_sound_level"),
 		m_sonar_distance_output(*this, "herojr_sonar_distance"),
 		m_sonar_init_time_us(*this, "herojr_sonar_init_time_us"),
 		m_sonar_echo_time_us(*this, "herojr_sonar_echo_time_us"),
@@ -186,14 +185,14 @@ public:
 	void herojr(machine_config &config) ATTR_COLD;
 	DECLARE_INPUT_CHANGED_MEMBER(sleep_norm_changed);
 	DECLARE_INPUT_CHANGED_MEMBER(reset_changed);
+	enum : u32 { SENSOR_LIGHT, SENSOR_SOUND, SENSOR_SONAR, SENSOR_MOTION };
+	DECLARE_INPUT_CHANGED_MEMBER(sensor_changed);
 
 protected:
 	virtual void machine_start() override ATTR_COLD;
 	virtual void machine_reset() override ATTR_COLD;
 
 private:
-	static constexpr u16 HEROJR_SENSOR_BASE = 0xd860; // bridge injection aperture, not original hardware
-
 	// Steering geometry — the v1.6 ROM's own constants (hero-jr-adc-encoder-
 	// spec.md §5.3, blessed 2026-07-04; §7.3 remediation): travel = 1233
 	// steps limit-to-limit ($04D1, the value $D1E5 stores to $0579 at the D7
@@ -232,8 +231,6 @@ private:
 
 	DECLARE_DEVICE_IMAGE_LOAD_MEMBER(cart_load);
 	void mem_map(address_map &map) ATTR_COLD;
-	u8 sensor_debug_r(offs_t offset);
-	void sensor_debug_w(offs_t offset, u8 data);
 	u8 rtc_r(offs_t offset);
 	u8 u214_port_a_r();
 	u8 keypad_matrix_r();
@@ -309,9 +306,6 @@ private:
 	required_device<pia6821_device> m_u215;
 	required_device<votrax_sc01_device> m_votrax;
 	required_ioport_array<4> m_keypad_rows;
-	required_ioport m_light_level;
-	required_ioport m_sound_level;
-	required_ioport m_sonar_distance;
 	required_ioport m_sleep_norm;
 	required_ioport m_sw201;
 
@@ -324,6 +318,8 @@ private:
 	output_finder<> m_adc_sample;
 	output_finder<> m_adc_output;
 	output_finder<> m_sonar_echo;
+	output_finder<> m_light_output;
+	output_finder<> m_sound_output;
 	output_finder<> m_sonar_distance_output;
 	// Emulated-time telemetry (µs, masked into the s31 output range so the
 	// double->s32 cast stays defined; wraps after ~35 emulated minutes,
@@ -532,6 +528,8 @@ void herojr_state::machine_start()
 	m_adc_sample.resolve();
 	m_adc_output.resolve();
 	m_sonar_echo.resolve();
+	m_light_output.resolve();
+	m_sound_output.resolve();
 	m_sonar_distance_output.resolve();
 	m_sonar_init_time_us.resolve();
 	m_sonar_echo_time_us.resolve();
@@ -658,7 +656,6 @@ void herojr_state::reset_interface_state()
 	m_u214_control_b = 0;
 	m_u214_ca1_flag = 0; // 6821 reset clears the interrupt flags
 	m_u214_ca2 = 1; // reset puts CA2 in input mode: undriven ⇒ awake side
-	m_motion_detector_state = 0;
 	m_speech_data = 0;
 	m_u215_ddr_a = 0;
 	m_u215_port_b = 0;
@@ -675,9 +672,6 @@ void herojr_state::reset_interface_state()
 	m_drive_direction = 0;
 	// m_steering_position deliberately NOT reset: the shaft is mechanical
 	// state and survives interface resets / Vcc loss (see the member note).
-	m_light_sample = m_light_level->read() & 0xff;
-	m_sound_sample = m_sound_level->read() & 0xff;
-	m_sonar_distance_sample = m_sonar_distance->read() & 0xff;
 	m_speech_power_state = 0;
 	m_speech_request = 1;
 	m_speech_request_flag = 0;
@@ -693,6 +687,9 @@ void herojr_state::reset_interface_state()
 	m_adc_sample = 0;
 	m_adc_output = 0;
 	m_sonar_echo = 0;
+	// The environment survives RESET and sleep, unlike the conversion circuitry.
+	m_light_output = m_light_sample;
+	m_sound_output = m_sound_sample;
 	m_sonar_distance_output = m_sonar_distance_sample;
 	m_sonar_init_time_us = 0;
 	m_sonar_echo_time_us = 0;
@@ -708,7 +705,7 @@ void herojr_state::reset_interface_state()
 	m_motor_right = 0;
 	m_motor_head = 0;
 	m_motor_arm = 0;
-	m_motion_detector = 0;
+	m_motion_detector = m_motion_detector_state;
 	m_wheel_feedback = 0;
 	m_drive_activity = 0;
 	m_u214_control_b_output = 0;
@@ -958,41 +955,43 @@ void herojr_state::mem_map(address_map &map)
 	map(0xd841, 0xd841).rw(FUNC(herojr_state::u215_speech_power_r), FUNC(herojr_state::u215_speech_power_w));
 	map(0xd842, 0xd842).rw(FUNC(herojr_state::u215_speech_control_r), FUNC(herojr_state::u215_speech_control_w));
 	map(0xd843, 0xd843).rw(FUNC(herojr_state::u215_sonar_echo_r), FUNC(herojr_state::u215_sonar_echo_w));
-	map(HEROJR_SENSOR_BASE + 0x00, HEROJR_SENSOR_BASE + 0x03).rw(FUNC(herojr_state::sensor_debug_r), FUNC(herojr_state::sensor_debug_w));
+	// JR-TM p. 26 leaves $D860-$D87F unassigned. No host controls on the bus.
 	map(0xd880, 0xdfff).rw(FUNC(herojr_state::rs232_r), FUNC(herojr_state::rs232_w));
 
 	map(0x8000, 0xd7ff).rom().region("maincpu", 0);
 	map(0xe000, 0xffff).rom().region("maincpu", 0x6000);
 }
 
-u8 herojr_state::sensor_debug_r(offs_t offset)
+INPUT_CHANGED_MEMBER(herojr_state::sensor_changed)
 {
-	switch (offset & 0x03)
+	// Output fields deliver the bridge's byte synchronously on bit 8 high.
+	// Ignore the low phase, which rearms MAME's change detector for repeats.
+	if (field.type() == IPT_OUTPUT)
 	{
-	case 0x00: return m_light_sample;
-	case 0x01: return m_sound_sample;
-	case 0x02: return m_sonar_distance_sample;
-	case 0x03: return m_motion_detector_state;
-	default: return 0;
+		if (!BIT(newval, 8))
+			return;
 	}
-}
+	else if (machine().phase() != machine_phase::RUNNING)
+		return; // Ignore saved adjusters applied during initial configuration.
 
-void herojr_state::sensor_debug_w(offs_t offset, u8 data)
-{
-	switch (offset & 0x03)
+	const u8 data = u8(newval);
+	driver_tracef("sensor_changed channel=%u data=%u", param, data);
+	switch (param)
 	{
-	case 0x00:
+	case SENSOR_LIGHT:
 		m_light_sample = data;
+		m_light_output = data;
 		break;
-	case 0x01:
+	case SENSOR_SOUND:
 		m_sound_sample = data;
+		m_sound_output = data;
 		break;
-	case 0x02:
+	case SENSOR_SONAR:
 		m_sonar_distance_sample = data;
 		m_sonar_distance_output = data;
 		break;
-	case 0x03:
-		m_motion_detector_state = BIT(data, 0) ? 1 : 0;
+	case SENSOR_MOTION:
+		m_motion_detector_state = BIT(data, 0);
 		m_motion_detector = m_motion_detector_state;
 		break;
 	}
@@ -1891,13 +1890,25 @@ static INPUT_PORTS_START(herojr)
 	PORT_BIT(0x01, IP_ACTIVE_HIGH, IPT_KEYPAD) PORT_NAME("ENTER / F") PORT_CODE(KEYCODE_F)
 
 	PORT_START("LIGHT")
-	PORT_ADJUSTER(50, "Light level")
+	PORT_ADJUSTER(50, "Light level") PORT_CHANGED_MEMBER(DEVICE_SELF, FUNC(herojr_state::sensor_changed), herojr_state::SENSOR_LIGHT)
 
 	PORT_START("SOUND")
-	PORT_ADJUSTER(0, "Sound level")
+	PORT_ADJUSTER(0, "Sound level") PORT_CHANGED_MEMBER(DEVICE_SELF, FUNC(herojr_state::sensor_changed), herojr_state::SENSOR_SOUND)
 
 	PORT_START("SONAR")
-	PORT_ADJUSTER(48, "Sonar distance in inches")
+	PORT_ADJUSTER(48, "Sonar distance in inches") PORT_CHANGED_MEMBER(DEVICE_SELF, FUNC(herojr_state::sensor_changed), herojr_state::SENSOR_SONAR)
+
+	PORT_START("HOST_LIGHT")
+	PORT_BIT(0x1ff, IP_ACTIVE_HIGH, IPT_OUTPUT) PORT_CHANGED_MEMBER(DEVICE_SELF, FUNC(herojr_state::sensor_changed), herojr_state::SENSOR_LIGHT)
+
+	PORT_START("HOST_SOUND")
+	PORT_BIT(0x1ff, IP_ACTIVE_HIGH, IPT_OUTPUT) PORT_CHANGED_MEMBER(DEVICE_SELF, FUNC(herojr_state::sensor_changed), herojr_state::SENSOR_SOUND)
+
+	PORT_START("HOST_SONAR")
+	PORT_BIT(0x1ff, IP_ACTIVE_HIGH, IPT_OUTPUT) PORT_CHANGED_MEMBER(DEVICE_SELF, FUNC(herojr_state::sensor_changed), herojr_state::SENSOR_SONAR)
+
+	PORT_START("HOST_MOTION")
+	PORT_BIT(0x1ff, IP_ACTIVE_HIGH, IPT_OUTPUT) PORT_CHANGED_MEMBER(DEVICE_SELF, FUNC(herojr_state::sensor_changed), herojr_state::SENSOR_MOTION)
 
 	PORT_START("SLEEP_NORM")
 	PORT_BIT(0x01, 0x01, IPT_OTHER) PORT_NAME("Sleep/Norm") PORT_CODE(KEYCODE_F12) PORT_CHANGED_MEMBER(DEVICE_SELF, FUNC(herojr_state::sleep_norm_changed), 0)
