@@ -379,7 +379,7 @@ local herojr_reset_release_at = nil
 --           is out of reset; without this escape a client breakpoint on
 --           the boot path would pause emulated time and deadlock the
 --           acknowledgement — tier-1 reset-entry does exactly that).
-local pending_reset_ack = nil       -- { client, id }; single-client protocol
+local pending_reset_ack = nil       -- { client, id, pauses }; drop_client discards all three
 local machine_reset_count = 0       -- bumped by the machine-reset notifier
 local machine_reset_baseline = 0    -- count captured when the reset was requested
 local herojr_reset_respond_at = nil -- emulated instant the release is provably sampled
@@ -844,11 +844,11 @@ end
 
 -- Order across event kinds even when several changes share a frozen timestamp.
 local event_sequence = 0
-local stop_sequence, last_stop = 0, nil
+local stop_sequence, last_stop, visible_socket = 0, nil, nil
 local function number_stop(payload)
   stop_sequence = stop_sequence + 1
   payload.stopSequence = stop_sequence
-  last_stop = payload
+  last_stop, visible_socket = payload, socket_id
   return payload
 end
 local function broadcast_event(name, payload)
@@ -974,7 +974,7 @@ local function get_capabilities()
     systemDescription = system_description(),
     sessionToken = os.getenv("HEATHKIT_HERO_SESSION_TOKEN"),
     engineBuild = emu.hero_engine_build and emu.hero_engine_build(),
-    pluginBuild = "hero-bridge-stops9",
+    pluginBuild = "hero-bridge-stops11",
     stopSequence = stop_sequence,
     inspectMaxBytes = inspect_limit,
     protocolVersion = 1,
@@ -1637,9 +1637,13 @@ local function broadcast_stop(payload)
   fresh_stop_client = nil
   if payload.owners and #payload.owners > 0 then
     fresh_stop_client = clients[1]
-    for _, owner in ipairs(payload.owners) do
-      if owner.socket ~= socket_id then fresh_stop_client = nil end
+    local function check_owners(cause)
+      for _, owner in ipairs(cause.owners or {}) do
+        if owner.socket ~= socket_id then fresh_stop_client = nil end
+      end
     end
+    check_owners(payload)
+    for _, cause in ipairs(payload.otherReasons or {}) do check_owners(cause) end
   end
   broadcast_io_changed(true)
   broadcast_event("stopped", payload)
@@ -2353,6 +2357,55 @@ local function reset_machine(params)
   return DEFER_RESPONSE
 end
 
+-- Reserve write for #10. No write stops can be armed yet.
+local stop_priority = { robotLanguageRead = 1, write = 1, breakpoint = 2,
+  pause = 3, step = 4, runFor = 4, entry = 5 }
+
+-- Snapshot every ID and owner before clearing either trigger.
+local function report_halt(read, execution, pause)
+  local pc = get_register("pc")
+  local causes = {}
+  if read then
+    causes[1] = { reason = "robotLanguageRead", addr = read.addr, pc = pc,
+      value = debugger_manager().wpdata & 0xff, watchpoint = read.index, owners = describe_point(read).owners }
+  end
+  local temp = execution and temp_step_breakpoints[execution.index]
+  if execution and (not temp or execution.count > 1) then
+    causes[#causes + 1] = { reason = "breakpoint", addr = execution.addr,
+      breakpoint = execution.index, owners = describe_point(execution).owners }
+  end
+  if pause then causes[#causes + 1] = { reason = "pause", addr = pc } end
+  if pending_step_reason and (#causes > 0 or temp or pending_step_seen_run or pc ~= pending_step_start_pc) then
+    local step = { reason = pending_step_reason, addr = pc }
+    if temp then
+      step.breakpoint, step.owners = execution.index, { temp }
+    elseif next(temp_step_breakpoints) then
+      step.targets = {}
+      for index, owner in pairs(temp_step_breakpoints) do
+        step.targets[#step.targets + 1] = { breakpoint = index, addr = by_index.execution[index].addr, owners = { owner } }
+      end
+      table.sort(step.targets, function(a, b) return a.breakpoint < b.breakpoint end)
+    end
+    causes[#causes + 1] = step
+  end
+  if #causes == 0 then return end
+  table.sort(causes, function(a, b) return stop_priority[a.reason] < stop_priority[b.reason] end)
+  local primary = table.remove(causes, 1)
+  if #causes > 0 then primary.otherReasons = causes end
+  debugger_manager().execution_state = "stop"
+  emu.pause()
+  last_stop_pc = pc
+  if not pause then reset_ack_stop_seen = true end
+  pending_step_reason, pending_step_start_pc, pending_step_seen_run = nil, nil, false
+  clear_temp_step_breakpoints()
+  if read then
+    for _, owner in ipairs(primary.owners) do
+      if owner.type == "request" then release_stop(read, owner) end
+    end
+  end
+  broadcast_stop(primary)
+end
+
 local handlers = {
   get_capabilities = function() return get_capabilities() end,
   get_registers = function() return get_registers() end,
@@ -2380,15 +2433,14 @@ local handlers = {
     cpu_debug():go()
     return {}
   end,
-  pause = function()
-    trace("pause request pc=" .. trace_address(get_register("pc")))
-    clear_temp_step_breakpoints()
-    pending_step_reason = nil
-    pending_step_start_pc = nil
-    pending_step_seen_run = false
-    debugger_manager().execution_state = "stop"
-    emu.pause()
-    broadcast_stop({ reason = "pause", addr = get_register("pc") })
+  pause = function(params)
+    -- A user Pause acknowledges an already reported halt. Explicit tool
+    -- sampling pauses can request a fresh observation after pause/runFor.
+    if visible_socket == socket_id and debugger_manager().execution_state == "stop"
+        and (params.ifRunning ~= false or (last_stop.reason ~= "pause" and last_stop.reason ~= "runFor")) then
+      return {}
+    end
+    report_halt(nil, nil, true)
     return {}
   end,
   pause_for_setup = function(params)
@@ -2401,7 +2453,7 @@ local handlers = {
     debugger_manager().execution_state = "stop"
     emu.pause()
     broadcast_io_changed(true)
-    if params.entry then return number_stop({ reason = "entry", addr = get_register("pc") }) end
+    if params.entry and visible_socket ~= socket_id then return number_stop({ reason = "entry", addr = get_register("pc") }) end
     return {}
   end,
   step_in = function()
@@ -2478,6 +2530,23 @@ local function send_response(client, response)
   return sent, result
 end
 
+-- Pause must not freeze Junior's hold/settle clock or report HERO 1's
+-- pre-reset PC while its scheduled soft reset is still pending.
+local function answer_reset(ack, failure)
+  local reply = failure and { id = ack.id, ok = false, error = failure }
+    or { id = ack.id, ok = true, result = {}, stopSequence = stop_sequence,
+      stopped = debugger_manager().execution_state == "stop" }
+  if not send_response(ack.client, reply) then return false end
+  if not failure and #ack.pauses > 0 and not reset_ack_stop_seen then
+    report_halt(nil, nil, true)
+  end
+  for _, id in ipairs(ack.pauses) do
+    local pause = failure and { id = id, ok = false, error = failure } or { id = id, ok = true, result = {} }
+    if not send_response(ack.client, pause) then return false end
+  end
+  return true
+end
+
 local guarded = { continue = true, step_in = true, step_over = true, step_out = true,
   run_for_ms = true, reset_machine = true, set_breakpoint = true, set_read_watchpoint = true }
 
@@ -2502,6 +2571,10 @@ local function handle_request(client, line)
   trace("handler enter #" .. tostring(request.id) .. " " .. tostring(request.cmd)
     .. " emulated=" .. tostring(emulated_time_seconds()))
   -- The scan, comparison and handler run in this pump without yielding to the CPU.
+  if request.cmd == "pause" and pending_reset_ack then
+    table.insert(pending_reset_ack.pauses, request.id or json_null)
+    return true
+  end
   local params = request.params or {}
   if guarded[request.cmd] and (type(params) ~= "table" or params.expectedStop ~= stop_sequence) then
     local stopped = debugger_manager().execution_state == "stop"
@@ -2513,6 +2586,9 @@ local function handle_request(client, line)
     .. " success=" .. tostring(success) .. " deferred=" .. tostring(result == DEFER_RESPONSE)
     .. " emulated=" .. tostring(emulated_time_seconds()))
   if success then
+    if guarded[request.cmd] and debugger_manager().execution_state == "run" then
+      last_stop, visible_socket = nil, nil
+    end
     if result == DEFER_RESPONSE then
       if pending_key_release and not pending_key_release.claimed then
         pending_key_release.client = client
@@ -2522,16 +2598,10 @@ local function handle_request(client, line)
           .. " deferred until the key hold reaches the emulated sampling floor")
         return true
       end
-      if pending_reset_ack then
-        -- Unreachable for a request/await client; answer a superseded
-        -- reset honestly rather than orphaning its id.
-        send_response(pending_reset_ack.client, {
-          id = pending_reset_ack.id,
-          ok = false,
-          error = "superseded by a newer reset_machine"
-        })
+      if pending_reset_ack and not answer_reset(pending_reset_ack, "superseded by a newer reset_machine") then
+        return false
       end
-      pending_reset_ack = { client = client, id = request.id or json_null }
+      pending_reset_ack = { client = client, id = request.id or json_null, pauses = {} }
       trace("response #" .. tostring(request.id) .. " " .. tostring(request.cmd) .. " deferred until the reset completes")
       return true
     end
@@ -2720,107 +2790,19 @@ local function poll()
   -- authoritative pre-request state. A queued resume naming the previous
   -- stop is refused before its handler can run.
   --
-  -- Stop IDENTITY comes from the debugger's own triggered-point state
-  -- (device_debug triggered_breakpoint()/triggered_watchpoint() — the same
-  -- read-and-clear accessors the gdbstub OSD consumes), never from console
-  -- text. The retired console scan (R3 remediation, 2026-07-12) matched
-  -- "Stopped at breakpoint ([0-9]+)" against MAME's "%X"-formatted HEX
-  -- index: the tenth breakpoint index of a session prints as "A", matches
-  -- nothing, and every later stop was silently dropped for the rest of the
-  -- session (conformance/tools/reproR3StopDetection.ts clause C wedged at
-  -- round 7 = index $A pre-fix); its last_stop_pc dedup could also eat a
-  -- legitimate immediate same-address re-stop. Each genuine halt sets the
-  -- triggered pointer fresh, so a stop→continue→same-address-stop
-  -- broadcasts every time, and the read-and-clear semantics make a
-  -- double-broadcast impossible.
+  -- Both native accessors are read-once. Never infer a hit from a PC
+  -- match, and never consume either pointer after releasing its owner.
   if manager.machine.debugger and manager.machine.debugger.execution_state == "stop" then
-    if pending_step_reason then
-      local addr = get_register("pc")
-      if pending_step_seen_run or addr ~= pending_step_start_pc then
-        last_stop_pc = addr
-        debugger_manager().execution_state = "stop"
-        emu.pause()
-        local target = stops.execution[addr]
-        local hit = target and temp_step_breakpoints[target.index] and describe_point(target)
-        clear_temp_step_breakpoints()
-        reset_ack_stop_seen = true
-        broadcast_stop({ reason = pending_step_reason, addr = addr, owners = hit and hit.owners,
-          breakpoint = hit and hit.index })
-        pending_step_reason = nil
-        pending_step_start_pc = nil
-        pending_step_seen_run = false
-      end
-    end
+    local execution, read
     if cpu_debug_available() then
-      -- Drain BOTH pointers every stopped pump so nothing stale can ever
-      -- be attributed to a later stop (a clear_temp_step_breakpoints above
-      -- already nulls a triggered temp breakpoint fork-side on bpclear).
-      local triggered_bp = cpu_debug():triggered_breakpoint()
-      local triggered_wp = cpu_debug():triggered_watchpoint()
-      -- A failed breakpoint broadcast can free the native watchpoint below.
-      local watchpoint_index = triggered_wp and triggered_wp.index
-      if herojr_reset_release_at then
-        -- Belt-and-suspenders: points are disabled across the reset engage
-        -- window, so no stop should reach here; if one does (e.g. a stop
-        -- already in flight when reset_machine was serviced), it belongs
-        -- to the dying boot — never broadcast it as a protocol event.
-        if triggered_bp or triggered_wp then
-          trace("suppressed stale-boot stop during reset engage pc=" .. trace_address(get_register("pc")))
-        end
-        triggered_bp = nil
-        triggered_wp = nil
-      end
-      if triggered_bp then
-        local breakpoint_index = triggered_bp.index
-        local point = by_index.execution[breakpoint_index]
-        local addr = point and point.addr
-        if temp_step_breakpoints[breakpoint_index] then
-          local hit = describe_point(point)
-          local current_pc = get_register("pc")
-          debugger_manager().execution_state = "stop"
-          emu.pause()
-          clear_temp_step_breakpoints()
-          last_stop_pc = current_pc
-          reset_ack_stop_seen = true
-          trace("broadcast stopped reason=step addr=" .. trace_address(current_pc))
-          broadcast_stop({ reason = "step", addr = current_pc, owners = hit.owners, breakpoint = breakpoint_index })
-          pending_step_reason = nil
-          pending_step_start_pc = nil
-          pending_step_seen_run = false
-        elseif addr then
-          debugger_manager().execution_state = "stop"
-          emu.pause()
-          last_stop_pc = addr
-          reset_ack_stop_seen = true
-          trace("broadcast stopped reason=breakpoint addr=" .. trace_address(addr) .. " index=" .. tostring(breakpoint_index))
-          broadcast_stop({ reason = "breakpoint", addr = addr, breakpoint = breakpoint_index, owners = describe_point(point).owners })
-        end
-      end
-      if triggered_wp then
-        local point = by_index.read[watchpoint_index]
-        local watch_addr = point and point.addr
-        if watch_addr then
-          local current_pc = get_register("pc")
-          local value = debugger_manager().wpdata & 0xff
-          debugger_manager().execution_state = "stop"
-          emu.pause()
-          last_stop_pc = current_pc
-          reset_ack_stop_seen = true
-          trace("broadcast stopped reason=robotLanguageRead addr=" .. trace_address(watch_addr) .. " value=$" .. string.format("%02X", value) .. " pc=" .. trace_address(current_pc) .. " index=" .. tostring(watchpoint_index))
-          local hit = describe_point(point)
-          for _, owner in ipairs(hit.owners) do
-            if owner.type == "request" then release_stop(point, owner) end
-          end
-          broadcast_stop({
-            reason = "robotLanguageRead",
-            owners = hit.owners,
-            addr = watch_addr,
-            pc = current_pc,
-            value = value,
-            watchpoint = watchpoint_index
-          })
-        end
-      end
+      local bp = cpu_debug():triggered_breakpoint()
+      local wp = cpu_debug():triggered_watchpoint()
+      execution = bp and by_index.execution[bp.index]
+      read = wp and by_index.read[wp.index]
+    end
+    -- During reset engage these triggers belong to the dying boot.
+    if not herojr_reset_release_at and (execution or read or pending_step_reason) then
+      report_halt(read, execution, false)
     end
   elseif manager.machine.debugger and manager.machine.debugger.execution_state == "run" then
     if pending_step_reason then
@@ -2847,10 +2829,7 @@ local function poll()
       pending_reset_ack = nil
       herojr_reset_respond_at = nil
       trace("response #" .. tostring(ack.id) .. " reset_machine ok (deferred until the reset completed)")
-      if not send_response(ack.client, { id = ack.id, ok = true, result = {}, stopSequence = stop_sequence,
-          stopped = debugger_manager().execution_state == "stop" }) then
-        drop_client(ack.client)
-      end
+      if not answer_reset(ack) then drop_client(ack.client) end
     end
   end
 
