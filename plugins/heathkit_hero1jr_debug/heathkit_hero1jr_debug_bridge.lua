@@ -412,6 +412,8 @@ local supported_commands = {
   "inspect_mem",
   "write_mem",
   "list_stops",
+  "set_stack_guard",
+  "get_stack_frames",
   "set_breakpoint",
   "clear_breakpoint",
   "set_read_watchpoint",
@@ -1023,7 +1025,7 @@ local function get_capabilities()
     systemDescription = system_description(),
     sessionToken = os.getenv("HEATHKIT_HERO_SESSION_TOKEN"),
     engineBuild = emu.hero_engine_build and emu.hero_engine_build(),
-    pluginBuild = "hero-bridge-evidence1-r1",
+    pluginBuild = "hero-bridge-evidence2-r1",
     stopSequence = stop_sequence,
     inspectMaxBytes = inspect_limit,
     protocolVersion = 1,
@@ -1072,11 +1074,32 @@ local function check_junior_write(p, token)
   return string.format("Cannot write HERO Jr $%04X-$%04X. %s", a, last, hint)
 end
 
+-- Include locals and gaps up to the oldest known saved byte. Compare
+-- the actual bus addresses and, on a stock Junior, every physical alias.
+local function invalidate_stack_write(addr, bytes)
+  if not cpu_debug_available() or #bytes == 0 then return end
+  local d = cpu_debug()
+  local s = d:hero_frames()
+  if not s[1] and not s.droppedTop then return end
+  local low, high = get_register("sp") + 1, s.droppedTop or (s[1].sp + #s[1].bytes)
+  if low > high then d:hero_clear_frames(); return end -- S wrapped past the known span
+  local mirrored = system_name() == "herojr" and junior_facts() == 0x7ff
+  for i in ipairs(bytes) do
+    local a = (addr + i - 1) & 0xffff
+    local alias = low + ((a - low) & 0x7ff)
+    if (a >= low and a <= high) or (mirrored and a < 0x2000 and alias < 0x2000 and alias <= high) then
+      d:hero_clear_frames()
+      return
+    end
+  end
+end
+
 local function write_memory(params)
   local addr = assert(params.addr, "write_mem requires addr")
   local bytes = assert(params.bytes, "write_mem requires bytes")
   local space = program_space()
 
+  invalidate_stack_write(addr, bytes)
   for i, byte in ipairs(bytes) do
     space:write_u8((addr + i - 1) & 0xffff, byte & 0xff)
   end
@@ -1706,6 +1729,7 @@ local function broadcast_stop(payload)
 end
 
 local function set_registers(params)
+  if cpu_debug_available() then cpu_debug():hero_clear_frames() end
   for name, _ in pairs(register_names) do
     if type(params[name]) == "number" then
       set_register(name, params[name])
@@ -2301,6 +2325,7 @@ local function initialize_herojr_warm_context(params)
   -- AF clear and AIE off, the awake ROM never consumes the alarm (spec
   -- §2.8), and in 12-hour mode the hour register never reads $00 (1-12
   -- with PM bit), so a $00 hr-alarm can never spuriously match and set AF.
+  cpu_debug():hero_clear_frames() -- Warm setup replaces retained RAM as well as the RTC.
   write_rtc_register(0x00, (t.second or 0) % 60)
   write_rtc_register(0x01, 0x00)
   write_rtc_register(0x02, (t.minute or 0) % 60)
@@ -2521,6 +2546,45 @@ local function report_halt(wp, execution, pause)
   broadcast_stop(primary)
 end
 
+local function stack_debug()
+  assert(debugger_manager().execution_state == "stop" and manager.machine.paused and not pending_reset_ack,
+    "Stack evidence requires a paused debugger")
+  return cpu_debug()
+end
+
+local function set_stack_guard(params)
+  local d, ranges = stack_debug(), params.ranges
+  if ranges == "disarm" then
+    d:hero_disarm()
+    return { guarded = false }
+  end
+  local invalid = "Expected one to eight inclusive 16-bit stack guard ranges"
+  assert(type(ranges) == "table" and #ranges >= 1 and #ranges <= 8, invalid)
+  local bounds = {}
+  for _, pair in ipairs(ranges) do
+    assert(type(pair) == "table" and #pair == 2, invalid)
+    local lo, hi = pair[1], pair[2]
+    assert(type(lo) == "number" and type(hi) == "number" and lo % 1 == 0 and hi % 1 == 0
+      and 0 <= lo and lo <= hi and hi <= 65535, invalid)
+    bounds[#bounds+1], bounds[#bounds+2] = lo, hi
+  end
+  assert(d:hero_guard(bounds), invalid)
+  return { guarded = true }
+end
+
+local function get_stack_frames()
+  local s, frames = stack_debug():hero_frames(), {}
+  for i, f in ipairs(s) do
+    f.address = f.sp + 1
+    frames[i] = f
+  end
+  if s.first then
+    s.first.cause = s.first.pc or (s.first.kind == "interrupt" and "interrupt entry" or "unknown")
+  end
+  return { stopSequence = stop_sequence, sp = get_register("sp"), frames = frames,
+    cleared = s.clears > 0, clears = s.clears, dropped = s.dropped, guarded = s.guarded > 0, first = s.first, count = s.count }
+end
+
 local handlers = {
   get_capabilities = function() return get_capabilities() end,
   get_registers = function() return get_registers() end,
@@ -2534,6 +2598,8 @@ local handlers = {
     return result
   end,
   list_stops = list_stops,
+  set_stack_guard = set_stack_guard,
+  get_stack_frames = get_stack_frames,
   set_breakpoint = stop_handler("execution", true),
   clear_breakpoint = stop_handler("execution", false),
   set_read_watchpoint = stop_handler("read", true),
@@ -2654,7 +2720,7 @@ local function answer_reset(ack, failure)
 end
 
 handlers.equipment_write = handlers.write_mem
-local guarded = { continue = true, step_in = true, step_over = true, step_out = true,
+local guarded = { set_stack_guard = true, get_stack_frames = true, continue = true, step_in = true, step_over = true, step_out = true,
   run_for_ms = true, reset_machine = true, set_breakpoint = true, set_read_watchpoint = true, set_write_watchpoint = true }
 
 -- Returns false when the client's socket is no longer writable (the caller

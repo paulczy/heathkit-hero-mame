@@ -105,7 +105,7 @@ public:
 		std::array<std::pair<u16, u16>, 8> ranges{};
 		unsigned guarded = 0;
 		bool mirrors = false;
-		u16 address = 0;
+		u16 address = 0, oldest_dropped_sp = 0, oldest_dropped_top = 0;
 		u64 collisions = 0, time_us = 0;
 		hero_frame &at(unsigned i) { return frames[(head + i) % frames.size()]; }
 	};

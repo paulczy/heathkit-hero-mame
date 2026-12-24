@@ -914,7 +914,7 @@ device_debug::hero_stack_state &device_debug::hero_frames()
 {
 	auto &s = m_hero.stack;
 	// The reset line suspends execution during sleep. device_reset runs on release.
-	if (m_hero_cpu && m_exec->suspended(SUSPEND_REASON_RESET) && s.size)
+	if (m_hero_cpu && m_exec->suspended(SUSPEND_REASON_RESET) && (s.size || s.dropped))
 		hero_clear_frames();
 	++s.reads;
 	return s;
@@ -989,6 +989,12 @@ void device_debug::hero_stack(char const *kind, u16 sp, u16 pc, u16 x, u8 a, u8 
 			return;
 		if (s.size == s.frames.size())
 		{
+			if (!s.dropped)
+			{
+				auto const &oldest = s.at(0);
+				s.oldest_dropped_sp = oldest.sp;
+				s.oldest_dropped_top = oldest.sp + (std::string_view(oldest.kind) == "call" ? 2 : 7);
+			}
 			++s.dropped;
 			s.head = (s.head + 1) % s.frames.size();
 			--s.size;
@@ -1000,6 +1006,9 @@ void device_debug::hero_stack(char const *kind, u16 sp, u16 pc, u16 x, u8 a, u8 
 	{
 		if (sp < (op == "RTI" ? 7 : op == "RTS" ? 2 : 1))
 			hero_clear_frames();
+		// Truncation describes lost history until even the oldest lost frame is passed.
+		if (s.dropped && sp > s.oldest_dropped_sp)
+			s.dropped = 0;
 		while (s.size && s.at(s.size - 1).sp < sp)
 			--s.size;
 		if (op == "RTI" || op == "RTS")

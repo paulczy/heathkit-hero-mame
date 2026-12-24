@@ -418,20 +418,28 @@ void lua_engine::initialize_debug(sol::table &emu)
 	device_debug_type.set_function("hero_resume", &device_debug::hero_resume);
 	device_debug_type.set_function("hero_armed_id", &device_debug::hero_armed_id);
 	device_debug_type.set_function("hero_clear_frames", &device_debug::hero_clear_frames);
+	device_debug_type.set_function("hero_disarm", [] (device_debug &dev) { dev.hero_guard({}, 0); });
 	device_debug_type.set_function("hero_guard", [] (device_debug &dev, sol::table bounds)
 	{
 		std::array<std::pair<u16, u16>, 8> ranges{};
-		unsigned const n = bounds.size();
-		if (n % 2 || n > 2 * ranges.size())
+		auto const n = bounds.size();
+		if (!n || n % 2 || n > 2 * ranges.size())
 			return false;
-		for (unsigned i = 0; i < n; i += 2)
+		unsigned seen = 0;
+		for (auto const &entry : bounds)
 		{
-			auto lo = bounds.get<sol::optional<u16>>(i + 1), hi = bounds.get<sol::optional<u16>>(i + 2);
-			if (!lo || !hi || *lo > *hi)
+			if (entry.first.get_type() != sol::type::number || entry.second.get_type() != sol::type::number)
 				return false;
-			ranges[i / 2] = { *lo, *hi };
+			double const k = entry.first.as<double>(), v = entry.second.as<double>();
+			if (!(k >= 1 && k <= n && k == std::trunc(k) && v >= 0 && v <= 65535 && v == std::trunc(v)))
+				return false;
+			auto &range = ranges[(unsigned(k) - 1) / 2];
+			(unsigned(k) % 2 ? range.first : range.second) = u16(v);
+			++seen;
 		}
-		dev.hero_guard(ranges, n / 2);
+		if (seen != n || std::any_of(ranges.begin(), ranges.end(), [] (auto const &r) { return r.first > r.second; }))
+			return false;
+		dev.hero_guard(ranges, seen / 2);
 		return true;
 	});
 	device_debug_type.set_function("hero_frames", [this] (device_debug &dev)
@@ -456,6 +464,7 @@ void lua_engine::initialize_debug(sol::table &emu)
 		};
 		for (unsigned i = 0; i < s.size; ++i)
 			result[i + 1] = row(s.at(i));
+		if (s.dropped) result["droppedTop"] = s.oldest_dropped_top;
 		if (s.last_return.kind) result["lastReturn"] = row(s.last_return);
 		if (s.last_move.kind) result["lastMove"] = row(s.last_move);
 		if (s.collisions)
