@@ -672,7 +672,8 @@ local function decode_json(text)
     end
 
     while true do
-      result[#result + 1] = parse_value()
+      local item = parse_value()
+      result[#result + 1] = item == nil and json_null or item
       skip_ws()
       local char = text:sub(pos, pos)
       if char == "]" then
@@ -905,17 +906,24 @@ local function jr_sensor_descriptors()
   return sensors
 end
 
+local function junior_facts()
+  local machine = manager.machine
+  local region = machine.memory.regions[":cartslot:cart:rom"]
+  local size = 0
+  if region then size = region.length end
+  return machine.output:get_value("herojr_ram_top"), size
+end
+
 local function herojr_hardware_capabilities()
   -- Socket population follows the launched configuration (-ramsize): the
   -- driver publishes top-of-populated-RAM as herojr_ram_top ($07FF stock 2K
   -- 6116 at U203, image mirrored x4 across the decoded window; $3FFF
   -- expanded 16K = 8K at U203+U204). Absent sockets are open bus.
-  local ram_top = 0x07ff
-  local ok, value = pcall(function() return manager.machine.output:get_value("herojr_ram_top") end)
-  if ok and type(value) == "number" and value > 0 then
-    ram_top = value
+  local ram_top, size
+  if system_name() == "herojr" then
+    ram_top, size = junior_facts()
   end
-  local expanded = ram_top >= 0x3fff
+  local expanded = ram_top == 0x3fff
   return {
     memory = {
       ramTop = ram_top,
@@ -926,12 +934,12 @@ local function herojr_hardware_capabilities()
         and { startAddress = 0x2000, endAddress = 0x3fff, kind = "ram", device = "8Kx8" }
         or { startAddress = 0x2000, endAddress = 0x3fff, kind = "openBus" },
       u205 = { startAddress = 0x4000, endAddress = 0x5fff, kind = "openBus" },
-      u206 = { startAddress = 0x6000, endAddress = 0x7fff, kind = "cartridgeRom", slot = "cartslot" },
+      u206 = { startAddress = 0x6000, endAddress = 0x7fff, kind = size == 8192 and "cartridgeRom" or "openBus", slot = "cartslot" },
       monitorRom = { startAddress = 0x8000, endAddress = 0xffff, ioHoleStart = 0xd800, ioHoleEnd = 0xdfff }
     },
     hostSensors = jr_sensor_descriptors(),
     io = { rtc = 0xd810, u214 = 0xd820, u215 = 0xd840, rs232 = 0xd880 },
-    cartridge = { startAddress = 0x6000, endAddress = 0x7fff, size = 0x2000, slot = "cartslot", banking = "unsupported" },
+    cartridge = { startAddress = 0x6000, endAddress = 0x7fff, size = size, slot = "cartslot", banking = "unsupported" },
     debugAddresses = {
       keypad = 0xd820,
       driveControl = 0xd821,
@@ -976,21 +984,28 @@ end
 
 local inspect_limit = 4096
 
+local write_limit, checked_socket = 320, nil
+local equipment_key = os.getenv("HEATHKIT_HERO_EQUIPMENT_KEY")
+if equipment_key and equipment_key ~= "" then table.insert(supported_commands, "equipment_write") end
+
 local function get_capabilities()
+  local hardware = hardware_capabilities()
+  checked_socket = socket_id
   return {
+    socket = socket_id, writeMaxBytes = write_limit,
     system = system_name(),
     profile = system_name(),
     systemDescription = system_description(),
     sessionToken = os.getenv("HEATHKIT_HERO_SESSION_TOKEN"),
     engineBuild = emu.hero_engine_build and emu.hero_engine_build(),
-    pluginBuild = "hero-bridge-step3",
+    pluginBuild = "hero-bridge-load2",
     stopSequence = stop_sequence,
     inspectMaxBytes = inspect_limit,
     protocolVersion = 1,
     transport = "tcp",
     cpuClockHz = cpu_clock_hz(),
     commands = supported_commands,
-    hardware = hardware_capabilities()
+    hardware = hardware
   }
 end
 
@@ -1005,6 +1020,31 @@ local function read_memory(params)
   end
 
   return { bytes = bytes }
+end
+
+-- Check the complete span in this pump before touching the bus. These are
+-- the three physical program-storage spans tested against juniorMemory.ts.
+local function check_junior_write(p, token)
+  local top, size = junior_facts()
+  if checked_socket ~= socket_id or not token or token == "" or token ~= os.getenv("HEATHKIT_HERO_SESSION_TOKEN")
+      or p.socket ~= socket_id or p.expectedStop ~= stop_sequence or p.ramTop ~= top or p.cartridgeBytes ~= size
+      or (top ~= 0x07ff and top ~= 0x3fff) or (size ~= 0 and size ~= 8192) then
+    return "HERO Jr memory or stop changed. Pause and refresh before writing."
+  end
+  if debugger_manager().execution_state ~= "stop" or not manager.machine.paused or pending_reset_ack then
+    return "Pause HERO Jr before writing memory."
+  end
+  local a, bytes = p.addr, p.bytes
+  if type(a) ~= "number" or a % 1 ~= 0 or a < 0 or a > 65535 or type(bytes) ~= "table"
+      or #bytes < 1 or #bytes > write_limit then return "Supply a 16-bit address and 1 to 320 bytes." end
+  for _, b in ipairs(bytes) do
+    if type(b) ~= "number" or b % 1 ~= 0 or b < 0 or b > 255 then return "Supply integer bytes from 0 to 255." end
+  end
+  local last = a + #bytes - 1
+  if a >= 0x0114 and last <= 0x02f3 then return end
+  if top == 0x3fff and ((a >= 0x0a02 and last <= 0x1fff) or (a >= 0x2000 and last <= top)) then return end
+  local hint = top == 0x07ff and "Use $0114-$02F3." or "Use $0114-$02F3 or $0A02-$3FFF. Split writes at $2000."
+  return string.format("Cannot write HERO Jr $%04X-$%04X. %s", a, last, hint)
 end
 
 local function write_memory(params)
@@ -2532,6 +2572,7 @@ local function answer_reset(ack, failure)
   return true
 end
 
+handlers.equipment_write = handlers.write_mem
 local guarded = { continue = true, step_in = true, step_over = true, step_out = true,
   run_for_ms = true, reset_machine = true, set_breakpoint = true, set_read_watchpoint = true }
 
@@ -2561,6 +2602,14 @@ local function handle_request(client, line)
     return true
   end
   local params = request.params or {}
+  if request.cmd == "equipment_write" or request.cmd == "initialize_herojr_warm_context" then
+    if not equipment_key or equipment_key == "" or request.equipmentKey ~= equipment_key then
+      return send_response(client, { id = request.id, ok = false, error = "Equipment writes require the local tool launcher." })
+    end
+  elseif request.cmd == "write_mem" and system_name() == "herojr" then
+    local refusal = check_junior_write(type(params) == "table" and params or {}, request.sessionToken)
+    if refusal then return send_response(client, { id = request.id, ok = false, error = refusal }) end
+  end
   if guarded[request.cmd] and (type(params) ~= "table" or params.expectedStop ~= stop_sequence) then
     local stopped = debugger_manager().execution_state == "stop"
     return send_response(client, { id = request.id, ok = false, error = "Stale HERO stop",
@@ -2604,10 +2653,8 @@ local function handle_request(client, line)
   return send_response(client, { id = request.id or json_null, ok = false, error = tostring(result) })
 end
 
--- A single NDJSON line is bounded: the largest legitimate request is a
--- write_mem of a few KB. Past this cap the line is discarded to its
--- terminating newline and answered with one id:null error instead of
--- growing the buffer without bound.
+-- Count the original UTF-8 bytes, including LF. A bounded receive also
+-- preserves CR bytes which LuaSocket's line mode would silently remove.
 local MAX_REQUEST_LINE_BYTES = 256 * 1024
 local oversized_discard = {}
 
@@ -2617,47 +2664,30 @@ end
 
 local function poll_client(client)
   while true do
-    local line, err, partial = client:receive("*l")
-    if line then
+    local chunk, err, partial = client:receive(8192)
+    local data, start = chunk or partial or "", 1
+    while start <= #data do
+      local lf = data:find("\n", start, true)
+      local prefix = receive_buffers[client] or ""
+      local last = lf or #data
+      if #prefix + last - start + 1 > MAX_REQUEST_LINE_BYTES then
+        oversized_discard[client] = true
+      end
+      receive_buffers[client] = nil
       if oversized_discard[client] then
-        -- This line is the tail of a discarded oversized line; drop it and
-        -- report once, then resume normal framing.
-        oversized_discard[client] = nil
-        local sent = send_response(client, {
-          id = json_null,
-          ok = false,
-          error = "request line exceeded " .. tostring(MAX_REQUEST_LINE_BYTES) .. " bytes and was discarded"
-        })
-        if not sent then
-          return false
+        if lf then
+          oversized_discard[client] = nil
+          if not send_response(client, { id = json_null, ok = false,
+              error = "request line exceeded " .. MAX_REQUEST_LINE_BYTES .. " bytes and was discarded" }) then return false end
         end
+      elseif lf then
+        if not handle_request(client, prefix .. data:sub(start, lf - 1)) then return false end
       else
-        -- G0-05 split-line framing: a request that arrived across TCP
-        -- segments accumulated its prefix in receive_buffers; the newline
-        -- completes it here.
-        local prefix = receive_buffers[client]
-        if prefix then
-          line = prefix .. line
-          receive_buffers[client] = nil
-        end
-        if not handle_request(client, line) then
-          return false
-        end
+        receive_buffers[client] = prefix .. data:sub(start)
       end
-    elseif err == "timeout" then
-      if partial and #partial > 0 and not oversized_discard[client] then
-        local buffered = (receive_buffers[client] or "") .. partial
-        if #buffered > MAX_REQUEST_LINE_BYTES then
-          receive_buffers[client] = nil
-          oversized_discard[client] = true
-        else
-          receive_buffers[client] = buffered
-        end
-      end
-      return true
-    else
-      return false -- EOF, reset or another terminal receive error
+      start = last + 1
     end
+    if not chunk then return err == "timeout" end
   end
 end
 
