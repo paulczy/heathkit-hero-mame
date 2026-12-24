@@ -522,6 +522,8 @@ device_debug::device_debug(device_t &device)
 	std::string_view const system(device.machine().system().name);
 	m_hero_cpu = (system == "hero1" || system == "herojr") && std::string_view(device.tag()) == ":maincpu";
 
+	if (m_hero_cpu && system == "herojr")
+		m_hero_history = std::make_unique<hero_history>();
 	if (m_hero_cpu)
 		device.machine().save().register_postload(save_prepost_delegate(FUNC(device_debug::hero_after_load), this));
 
@@ -624,6 +626,7 @@ device_debug::device_debug(device_t &device)
 
 device_debug::~device_debug()
 {
+	hero_history_stop();
 	// free breakpoints and watchpoints
 	breakpoint_clear_all();
 	watchpoint_clear_all();
@@ -914,6 +917,8 @@ void device_debug::hero_dispatch(offs_t pc, bool hooked)
 	m_hero.pc = pc;
 	m_hero.cycles = hooked ? m_exec->total_cycles() : ~u64(0);
 	++m_hero_serial;
+	if (m_hero_recording)
+		hero_record_instruction(hooked);
 	if (m_hero_armed)
 	{
 		m_hero_step.pc = m_hero.pc;
@@ -922,10 +927,134 @@ void device_debug::hero_dispatch(offs_t pc, bool hooked)
 	}
 }
 
+// History is separate from the resettable hit, frame and pin evidence.
+// Sequence is implicit in the occupied interval [next - size, next).
+device_debug::hero_record &device_debug::hero_append(hero_event kind, hero_reason cause)
+{
+	auto &h = *m_hero_history;
+	if (h.size == h.rows.size())
+		++h.overwritten;
+	else
+		++h.size;
+	auto &r = h.rows[h.next++ % h.rows.size()];
+	r = {};
+	r.time_us = m_device.machine().time().as_ticks(1000000);
+	r.kind = kind;
+	r.cause = cause;
+	return r;
+}
+
+void device_debug::hero_history_boundary(hero_reason reason)
+{
+	if (m_hero_history)
+	{
+		m_hero_history->size = 0;
+		hero_append(hero_event::gap, reason);
+	}
+}
+
+void device_debug::hero_record_instruction(bool hooked)
+{
+	if (!hooked)
+	{
+		hero_append(hero_event::gap, hero_reason::unknown);
+		return;
+	}
+	auto &h = *m_hero_history;
+	auto &r = hero_append(hero_event::instruction, hero_reason::instruction);
+	r.pc = m_hero.pc;
+	r.a = h.a->value();
+	r.b = h.b->value();
+	r.cc = h.cc->value();
+	r.sp = h.sp->value();
+	r.x = h.x->value();
+}
+
+void device_debug::hero_record_write(address_space &space, offs_t address, u8 data)
+{
+	auto &machine = m_device.machine();
+	hero_reason cause = hero_reason::host;
+	if (m_hero.interrupt)
+		cause = hero_reason::entry;
+	else if (hero_instruction())
+		cause = hero_reason::instruction;
+	else if (m_exec->executing() && !machine.debugger().cpu().within_instruction_hook())
+	{
+		hero_append(hero_event::gap, hero_reason::unknown);
+		cause = hero_reason::unknown;
+	}
+	auto &r = hero_append(hero_event::write, cause);
+	if (cause == hero_reason::instruction)
+		r.pc = m_hero.pc;
+	r.address = address;
+	r.value = data;
+	auto const guard = machine.disable_side_effects();
+	r.old = space.read_byte(address);
+}
+
+bool device_debug::hero_history_start(double ram_top)
+{
+	if (!m_hero_history || m_hero_recording || !m_device.machine().debugger().cpu().is_stopped())
+		return false;
+	// The range is all installed Junior RAM, including code and every stock mirror.
+	if ((ram_top != 0x07ff && ram_top != 0x3fff) || ram_top != m_device.machine().output().get_value("herojr_ram_top"))
+		return false;
+	auto &h = *m_hero_history;
+	auto reg = [this] (std::string_view name) -> device_state_entry const *
+	{
+		for (auto const &entry : m_state->state_entries())
+			if (entry->symbol() == name)
+				return entry.get();
+		return nullptr;
+	};
+	h.a = reg("A");
+	h.b = reg("B");
+	h.cc = reg("CC");
+	h.sp = reg("S");
+	h.x = reg("X");
+	if (!h.a || !h.b || !h.cc || !h.sp || !h.x)
+		return false;
+
+	auto &space = m_memory->space(AS_PROGRAM);
+	h.tap = space.install_write_tap(0, ram_top == 0x07ff ? 0x1fff : 0x3fff, "hero_history",
+		[this, &space] (offs_t address, u8 &data, u8 mask)
+		{
+			if (mask && m_hero_recording)
+				hero_record_write(space, address, data);
+		}, &h.tap);
+	m_hero_recording = true;
+	hero_append(hero_event::gap, hero_reason::start);
+	return true;
+}
+
+bool device_debug::hero_history_stop()
+{
+	if (!m_hero_history)
+		return false;
+	m_hero_recording = false;
+	m_hero_history->tap.remove();
+	return true;
+}
+
+bool device_debug::hero_history_clear()
+{
+	if (!m_hero_history)
+		return false;
+	m_hero_history->size = 0;
+	m_hero_history->overwritten = 0;
+	return true;
+}
+
+device_debug::hero_history const *device_debug::hero_history_read() const
+{
+	return m_hero_history && m_device.machine().debugger().cpu().is_stopped() ? m_hero_history.get() : nullptr;
+}
+
 void device_debug::hero_after_load()
 {
 	hero_clear_frames();
 	m_hero.signals = {};
+	hero_history_boundary(hero_reason::load);
 }
 
 bool device_debug::hero_instruction() const
@@ -949,6 +1078,18 @@ void device_debug::hero_signal(unsigned slot, char const *name, bool level, hero
 		}
 		else if (m_exec->executing() && !machine.debugger().cpu().within_instruction_hook())
 			row.cause = "unknown";
+	}
+	if (m_hero_recording)
+	{
+		hero_reason const cause = row.pc ? hero_reason::instruction : source == hero_source::device ? hero_reason::device :
+			std::string_view(row.cause) == "host" ? hero_reason::host : hero_reason::unknown;
+		if (cause == hero_reason::unknown)
+			hero_append(hero_event::gap, cause);
+		auto &r = hero_append(hero_event::signal, cause);
+		r.time_us = row.time_us;
+		r.pc = row.pc.value_or(0);
+		r.slot = slot;
+		r.value = row.level;
 	}
 }
 
@@ -987,6 +1128,12 @@ void device_debug::hero_stack(char const *kind, u16 sp, u16 pc, u16 x, u8 a, u8 
 	auto &s = m_hero.stack;
 	++s.hooks;
 	std::string_view const op(kind);
+	if (m_hero_recording && (op == "accepted" || op == "interrupt"))
+	{
+		auto &r = hero_append(hero_event::interrupt, op == "accepted" ? hero_reason::wake : hero_reason::entry);
+		r.pc = pc;
+		r.sp = sp;
+	}
 	// Follow actual pushes and returns, independent of frame eviction or a list clear.
 	// WAI saves bytes early. Only its acceptance adds interrupt depth.
 	if (m_hero_armed)

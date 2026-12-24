@@ -89,7 +89,7 @@ public:
 	void hero_opcode(u8 opcode) { if (m_hero_armed) m_hero_step.opcode = opcode; }
 	void hero_interrupt();
 	void hero_interrupt_end() { m_hero.interrupt = false; }
-	void hero_reset() { m_hero = {}; if (m_hero_armed) m_hero_step.outcome = "reset"; }
+	void hero_reset() { m_hero = {}; hero_history_boundary(hero_reason::reset); if (m_hero_armed) m_hero_step.outcome = "reset"; }
 
 	enum class hero_source { bus, host, device };
 	struct hero_change
@@ -101,6 +101,33 @@ public:
 	};
 	void hero_signal(unsigned slot, char const *name, bool level, hero_source source);
 	auto const &hero_signals() const { return m_hero.signals; }
+
+	enum class hero_event : u8 { gap, instruction, write, signal, interrupt };
+	enum class hero_reason : u8 { start, reset, load, unknown, instruction, host, device, entry, wake };
+	struct hero_record
+	{
+		u64 time_us;
+		u16 pc, sp, x, address;
+		u8 a, b, cc, value, old, slot;
+		hero_event kind;
+		hero_reason cause;
+	};
+	static_assert(sizeof(hero_record) == 24);
+	struct hero_history
+	{
+		std::array<hero_record, 4096> rows;
+		u64 next = 1, overwritten = 0;
+		unsigned size = 0;
+		memory_passthrough_handler tap;
+		device_state_entry const *a, *b, *cc, *sp, *x;
+		u64 first() const { return next - size; }
+		hero_record const &at(u64 seq) const { return rows[seq % rows.size()]; }
+	};
+	bool hero_history_start(double ram_top);
+	bool hero_history_stop();
+	bool hero_history_clear();
+	hero_history const *hero_history_read() const;
+	bool hero_recording() const { return m_hero_recording; }
 
 	struct hero_frame
 	{
@@ -291,6 +318,12 @@ private:
 		hero_stack_state stack{};
 		std::array<hero_change, 24> signals{};
 	} m_hero;
+	std::unique_ptr<hero_history> m_hero_history;
+	bool m_hero_recording = false;
+	hero_record &hero_append(hero_event kind, hero_reason cause);
+	void hero_history_boundary(hero_reason reason);
+	void hero_record_instruction(bool hooked);
+	void hero_record_write(address_space &space, offs_t address, u8 data);
 	void hero_after_load();
 	bool hero_instruction() const;
 	void hero_boundary(offs_t pc, bool waiting);

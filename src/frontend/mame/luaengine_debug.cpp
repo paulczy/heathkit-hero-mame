@@ -442,6 +442,59 @@ void lua_engine::initialize_debug(sol::table &emu)
 		dev.hero_guard(ranges, seen / 2);
 		return true;
 	});
+	device_debug_type.set_function("hero_history_start", &device_debug::hero_history_start);
+	device_debug_type.set_function("hero_history_stop", &device_debug::hero_history_stop);
+	device_debug_type.set_function("hero_history_clear", &device_debug::hero_history_clear);
+	device_debug_type.set_function("hero_history_read", [this] (device_debug &dev, double from, double limit) -> sol::object
+	{
+		using event = device_debug::hero_event;
+		using reason = device_debug::hero_reason;
+		auto const *h = dev.hero_history_read();
+		if (!h || !(from >= 0 && from <= h->next && from == std::trunc(from) &&
+				limit >= 1 && limit <= 256 && limit == std::trunc(limit)))
+			return sol::make_object(sol(), sol::nil);
+
+		auto rows = sol().create_table();
+		u64 seq = std::max(h->first(), u64(from));
+		for (unsigned i = 1; i <= limit && seq < h->next; ++i, ++seq)
+		{
+			static constexpr char const *kinds[] = { "gap", "instruction", "write", "signal", "interrupt" };
+			static constexpr char const *causes[] = { "start", "reset", "load", "unknown", "instruction", "host", "device", "interrupt entry", "wake" };
+			auto const &r = h->at(seq);
+			auto row = sol().create_table_with("sequence", seq, "timeUs", r.time_us,
+				"kind", kinds[unsigned(r.kind)], "cause", causes[unsigned(r.cause)]);
+			if (r.cause == reason::instruction)
+				row["pc"] = r.pc;
+			switch (r.kind)
+			{
+			case event::instruction:
+				row["a"] = r.a;
+				row["b"] = r.b;
+				row["cc"] = r.cc;
+				row["sp"] = r.sp;
+				row["x"] = r.x;
+				break;
+			case event::write:
+				row["address"] = r.address;
+				row["value"] = r.value;
+				row["old"] = r.old;
+				break;
+			case event::signal:
+				row["signal"] = dev.hero_signals()[r.slot].name;
+				row["level"] = r.value;
+				break;
+			case event::interrupt:
+				row["resumePc"] = r.pc;
+				row["sp"] = r.sp;
+				break;
+			case event::gap:
+				break;
+			}
+			rows[i] = row;
+		}
+		return sol().create_table_with("first", h->first(), "next", h->next, "overwritten", h->overwritten,
+			"recording", dev.hero_recording(), "capacity", h->rows.size(), "records", rows);
+	});
 	device_debug_type.set_function("hero_signals", [this] (device_debug &dev)
 	{
 		auto changes = sol().create_table();
