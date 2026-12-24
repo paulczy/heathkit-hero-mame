@@ -468,6 +468,7 @@ void debugger_cpu::wait_for_debugger(device_t &device)
 		if (m_machine.scheduled_event_pending())
 			set_execution_running();
 	}
+	device.debug()->hero_end_halt();
 	m_machine.sound().debugger_mute(false);
 
 	// remember the last visible CPU in the debugger
@@ -887,16 +888,62 @@ void device_debug::hero_resume(offs_t pc)
 		m_hero_resume_pc = pc;
 }
 
-void device_debug::hero_dispatch(offs_t pc, u8 opcode)
+void device_debug::hero_dispatch(offs_t pc, bool hooked)
 {
 	if (!m_hero_cpu)
 		return;
+	m_hero.pc = pc;
+	m_hero.cycles = hooked ? m_exec->total_cycles() : ~u64(0);
 	++m_hero_serial;
 	if (m_hero_armed)
+		m_hero_step.pc = m_hero.pc;
+}
+
+void device_debug::hero_interrupt()
+{
+	m_hero.interrupt = true;
+	m_hero_resume_pc.reset();
+	if (m_hero_armed)
+		m_hero_step.interrupt = true;
+}
+
+// Called before triggered() sets the debugger recursion guard. Only HERO
+// program taps are installed by the bridge. Host traffic must never halt it.
+bool device_debug::hero_watch(address_space &space, int index, offs_t address, u8 data, bool write)
+{
+	if (!m_hero_cpu)
+		return true;
+	if (!m_exec->executing())
+		return false;
+
+	auto &latch = m_hero.latch;
+	unsigned const slot = latch.count++;
+	if (slot >= latch.hits.size())
+		return true;
+	auto &hit = latch.hits[slot];
+	hit = { index, address, data, write, "unknown", {}, {} };
+	if (m_hero.interrupt)
+		hit.cause = "interrupt entry";
+	else if (m_hero.cycles == m_exec->total_cycles())
 	{
-		m_hero_step.pc = pc;
-		m_hero_step.opcode = opcode;
+		hit.cause = "instruction";
+		hit.pc = m_hero.pc;
 	}
+
+	// Jr's stock 2K repeats four times. The driver identifies the 16K
+	// configuration. HERO 1 expansion sockets are outside this allowlist.
+	if (write && space.spacenum() == AS_PROGRAM)
+	{
+		auto &machine = m_device.machine();
+		bool const jr = std::string_view(machine.system().name) == "herojr";
+		bool const expanded = jr && machine.output().get_value("herojr_ram_top") == 0x3fff;
+		if (address <= (expanded ? 0x3fff : jr ? 0x1fff : 0x0fff))
+		{
+			auto const guard = machine.disable_side_effects();
+			hit.old = space.read_byte(address);
+		}
+	}
+	return true;
 }
 
 void device_debug::hero_boundary(offs_t pc, bool waiting)

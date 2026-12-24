@@ -417,6 +417,30 @@ void lua_engine::initialize_debug(sol::table &emu)
 	device_debug_type.set_function("hero_arm", &device_debug::hero_arm);
 	device_debug_type.set_function("hero_resume", &device_debug::hero_resume);
 	device_debug_type.set_function("hero_armed_id", &device_debug::hero_armed_id);
+	device_debug_type.set_function("hero_hits",
+			[this] (device_debug &dev)
+			{
+				auto const &latch = dev.hero_hits();
+				sol::table result = sol().create_table();
+				unsigned const kept = std::min<unsigned>(latch.count, latch.hits.size());
+				result["dropped"] = latch.count - kept;
+				for (unsigned i = 0; i < kept; ++i)
+				{
+					auto const &hit = latch.hits[i];
+					sol::table row = sol().create_table();
+					row["index"] = hit.index;
+					row["address"] = hit.address;
+					row["value"] = hit.value;
+					row["kind"] = hit.write ? "write" : "read";
+					row["cause"] = hit.cause;
+					if (hit.pc)
+						row["opcodePc"] = *hit.pc;
+					if (hit.old)
+						row["oldValue"] = *hit.old;
+					result[i + 1] = row;
+				}
+				return result;
+			});
 	device_debug_type.set_function("hero_step_result",
 			[this] (device_debug &dev) -> sol::object
 			{

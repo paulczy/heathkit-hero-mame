@@ -354,6 +354,9 @@ void debug_watchpoint::triggered(read_or_write type, offs_t address, u64 data, u
 	else
 		address += m_space.alignment() - size - address_offset;
 
+	if (!m_debugInterface->hero_watch(m_space, m_index, address, data, type == read_or_write::WRITE))
+		return;
+
 	// stash the value that will be written or has just been read
 	debug.cpu().set_wpinfo(address, data, size * unit_size);
 
@@ -367,12 +370,14 @@ void debug_watchpoint::triggered(read_or_write type, offs_t address, u64 data, u
 		{
 			if (!m_condition.execute())
 			{
+				m_debugInterface->hero_reject_hit();
 				debug.cpu().set_within_instruction(false);
 				return;
 			}
 		}
 		catch (expression_error &)
 		{
+			m_debugInterface->hero_reject_hit();
 			debug.cpu().set_within_instruction(false);
 			return;
 		}
@@ -424,6 +429,8 @@ void debug_watchpoint::triggered(read_or_write type, offs_t address, u64 data, u
 		}
 		m_debugInterface->set_triggered_watchpoint(this);
 	}
+	else
+		m_debugInterface->hero_reject_hit();
 
 	debug.cpu().set_within_instruction(false);
 }

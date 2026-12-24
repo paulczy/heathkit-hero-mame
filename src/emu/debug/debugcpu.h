@@ -81,8 +81,31 @@ public:
 	u64 hero_armed_id() const { return m_hero_armed ? m_hero_step.id : 0; }
 	void hero_resume(offs_t pc);
 	void hero_branch(bool taken) { if (m_hero_armed) m_hero_step.taken = taken; }
-	void hero_dispatch(offs_t pc, u8 opcode);
-	void hero_interrupt() { m_hero_resume_pc.reset(); if (m_hero_armed) m_hero_step.interrupt = true; }
+	void hero_dispatch(offs_t pc, bool hooked);
+	void hero_opcode(u8 opcode) { if (m_hero_armed) m_hero_step.opcode = opcode; }
+	void hero_interrupt();
+	void hero_interrupt_end() { m_hero.interrupt = false; }
+	void hero_reset() { m_hero = {}; }
+
+	struct hero_hit
+	{
+		int index;
+		offs_t address;
+		u8 value;
+		bool write;
+		char const *cause;
+		std::optional<offs_t> pc;
+		std::optional<u8> old;
+	};
+	struct hero_latch
+	{
+		std::array<hero_hit, 16> hits;
+		unsigned count = 0; // includes overflow
+	};
+	hero_latch const &hero_hits() const { return m_hero.latch; }
+	void hero_end_halt() { m_hero.latch.count = 0; }
+	bool hero_watch(address_space &space, int index, offs_t address, u8 data, bool write);
+	void hero_reject_hit() { if (m_hero_cpu) --m_hero.latch.count; }
 	hero_step const &hero_result() const { return m_hero_step; }
 
 	// single stepping
@@ -216,6 +239,13 @@ private:
 	std::optional<offs_t>   m_hero_resume_pc;
 	u64                     m_hero_serial = 0;
 	hero_step               m_hero_step;
+	struct hero_evidence
+	{
+		offs_t pc = 0;
+		u64 cycles = ~u64(0);
+		bool interrupt = false;
+		hero_latch latch{};
+	} m_hero;
 	void hero_boundary(offs_t pc, bool waiting);
 
 	// stepping information

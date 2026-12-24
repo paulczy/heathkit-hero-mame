@@ -220,10 +220,12 @@ protected:
 
 	// debugger hooks
 	bool debugger_enabled() const { return bool(device().machine().debug_flags & DEBUG_FLAG_ENABLED); }
-	void debugger_instruction_hook(offs_t curpc)
+	bool debugger_instruction_hook(offs_t curpc)
 	{
-		if (device().machine().debug_flags & DEBUG_FLAG_CALL_HOOK)
-			device().debug()->instruction_hook(curpc);
+		if (!(device().machine().debug_flags & DEBUG_FLAG_CALL_HOOK))
+			return false;
+		device().debug()->instruction_hook(curpc);
+		return true;
 	}
 	void debugger_exception_hook(int exception)
 	{

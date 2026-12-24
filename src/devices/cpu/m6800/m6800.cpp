@@ -477,6 +477,8 @@ void m6800_cpu_device::enter_interrupt(const char *message, u16 irq_vector)
 	PCD = RM16(irq_vector);
 
 	increment_counter(cycles_to_eat);
+	if (debugger_enabled())
+		debug()->hero_interrupt_end();
 }
 
 /* check the IRQ lines for pending interrupts */
@@ -583,6 +585,8 @@ void m6800_cpu_device::state_string_export(const device_state_entry &entry, std:
 
 void m6800_cpu_device::device_reset()
 {
+	if (debug())
+		debug()->hero_reset();
 	m_cc = 0xc0;
 	SEI; /* IRQ disabled */
 	PCD = RM16(0xfffe);
@@ -633,10 +637,13 @@ void m6800_cpu_device::execute_run()
 void m6800_cpu_device::execute_one()
 {
 	pPPC = pPC;
-	debugger_instruction_hook(PCD);
+	bool const hooked = debugger_instruction_hook(PCD);
+	// A debugger wait can change PC. Even the opcode read can hit a watchpoint.
+	if (debugger_enabled())
+		debug()->hero_dispatch(PCD, hooked);
 	u8 ireg = M_RDOP(PCD);
 	if (debugger_enabled())
-		debug()->hero_dispatch(PCD, ireg);
+		debug()->hero_opcode(ireg);
 	PC++;
 	(this->*m_insn[ireg])();
 	increment_counter(m_cycles[ireg]);
