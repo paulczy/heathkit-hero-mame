@@ -91,6 +91,17 @@ public:
 	void hero_interrupt_end() { m_hero.interrupt = false; }
 	void hero_reset() { m_hero = {}; if (m_hero_armed) m_hero_step.outcome = "reset"; }
 
+	enum class hero_source { bus, host, device };
+	struct hero_change
+	{
+		char const *name = nullptr, *cause = nullptr;
+		u64 time_us = 0;
+		std::optional<offs_t> pc;
+		bool level = false;
+	};
+	void hero_signal(unsigned slot, char const *name, bool level, hero_source source);
+	auto const &hero_signals() const { return m_hero.signals; }
+
 	struct hero_frame
 	{
 		char const *kind;
@@ -278,7 +289,10 @@ private:
 		bool interrupt = false;
 		hero_latch latch{};
 		hero_stack_state stack{};
+		std::array<hero_change, 24> signals{};
 	} m_hero;
+	void hero_after_load();
+	bool hero_instruction() const;
 	void hero_boundary(offs_t pc, bool waiting);
 
 	// stepping information

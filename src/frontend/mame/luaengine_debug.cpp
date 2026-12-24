@@ -442,6 +442,18 @@ void lua_engine::initialize_debug(sol::table &emu)
 		dev.hero_guard(ranges, seen / 2);
 		return true;
 	});
+	device_debug_type.set_function("hero_signals", [this] (device_debug &dev)
+	{
+		auto changes = sol().create_table();
+		for (auto const &row : dev.hero_signals())
+		{
+			if (!row.name) continue;
+			auto r = sol().create_table_with("timeUs", row.time_us, "cause", row.cause, "level", int(row.level));
+			if (row.pc) r["pc"] = *row.pc;
+			changes[row.name] = r;
+		}
+		return changes;
+	});
 	device_debug_type.set_function("hero_frames", [this] (device_debug &dev)
 	{
 		auto &s = dev.hero_frames();

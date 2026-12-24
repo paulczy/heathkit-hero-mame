@@ -172,6 +172,11 @@ public:
 		m_u214_control_b_output(*this, "herojr_u214_control_b"),
 		m_u214_port_b_output(*this, "herojr_u214_port_b"),
 		m_u215_port_b_output(*this, "herojr_u215_port_b"),
+		m_u214_ddr_a_output(*this, "herojr_u214_ddr_a"),
+		m_u214_ddr_b_output(*this, "herojr_u214_ddr_b"),
+		m_u215_ddr_a_output(*this, "herojr_u215_ddr_a"),
+		m_u214_cra_output(*this, "herojr_u214_cra"),
+		m_u215_crb_output(*this, "herojr_u215_crb"),
 		m_u215_ddr_b_output(*this, "herojr_u215_ddr_b"),
 		m_rs232_status_output(*this, "herojr_rs232_status"),
 		m_rs232_data_output(*this, "herojr_rs232_data"),
@@ -187,6 +192,7 @@ public:
 	DECLARE_INPUT_CHANGED_MEMBER(reset_changed);
 	enum : u32 { SENSOR_LIGHT, SENSOR_SOUND, SENSOR_SONAR, SENSOR_MOTION };
 	DECLARE_INPUT_CHANGED_MEMBER(sensor_changed);
+	DECLARE_INPUT_CHANGED_MEMBER(key_changed);
 
 protected:
 	virtual void machine_start() override ATTR_COLD;
@@ -233,6 +239,14 @@ private:
 	void mem_map(address_map &map) ATTR_COLD;
 	u8 rtc_r(offs_t offset);
 	u8 u214_port_a_r();
+	using source = device_debug::hero_source;
+	enum line : unsigned { request, ready, request_flag, strobe, init, echo, echo_flag, pulse, wheel_flag,
+		motion, sqw, tick_flag, drive, direction, key0 };
+	void change(unsigned id, bool previous, bool level, source cause);
+	void keypad_lines(source cause);
+	void restore_observers();
+	u8 m_key_pins = 0xff;
+
 	u8 keypad_matrix_r();
 	u8 u214_port_b_r();
 	void u214_port_a_w(u8 data);
@@ -381,6 +395,11 @@ private:
 	// Peripheral Register read clears IRQB1, so observers compose the pin
 	// image from ORB & DDRB plus live PB4/PB6 inputs instead of bus-reading.
 	output_finder<> m_u215_port_b_output;
+	output_finder<> m_u214_ddr_a_output;
+	output_finder<> m_u214_ddr_b_output;
+	output_finder<> m_u215_ddr_a_output;
+	output_finder<> m_u214_cra_output;
+	output_finder<> m_u215_crb_output;
 	output_finder<> m_u215_ddr_b_output;
 	output_finder<> m_rs232_status_output;
 	output_finder<> m_rs232_data_output;
@@ -498,6 +517,48 @@ private:
 	emu_timer *m_sonar_echo_timer = nullptr;
 };
 
+// The short CB1 pulses have modelled edges, not a modelled width. Record the
+// leading edge separately from the latch, even when the latch was already set.
+void herojr_state::change(unsigned id, bool previous, bool level, source cause)
+{
+	static constexpr char const *names[] = {
+		"speechRequest", "speechReady", "speechFlag", "speechStrobe", "sonarInit", "sonarEcho",
+		"sonarFlag", "wheelPulse", "wheelFlag", "motion", "rtcSqw", "rtcFlag", "driveEnable",
+		"driveDirection", "key0", "key1", "key2", "key3", "key4", "key5", "key6", "key7" };
+	static_assert(std::size(names) == key0 + 8 && std::size(names) <= 24);
+	if (previous != level && m_maincpu->debug())
+		m_maincpu->debug()->hero_signal(id, names[id], level, cause);
+}
+
+// Observe the same resolved pins on changes to the contacts, drivers or
+// steering limits. No work on a CPU scan read, and no PIA read to acknowledge CA1.
+void herojr_state::keypad_lines(source cause)
+{
+	if (!m_maincpu->debug())
+		return;
+	u8 const pins = keypad_matrix_r();
+	for (unsigned i = 0; i != 8; ++i)
+		if (BIT(pins ^ m_key_pins, i))
+			change(key0 + i, BIT(m_key_pins, i), BIT(pins, i), cause);
+	m_key_pins = pins;
+}
+
+INPUT_CHANGED_MEMBER(herojr_state::key_changed)
+{
+	keypad_lines(source::host);
+}
+
+void herojr_state::restore_observers()
+{
+	m_key_pins = keypad_matrix_r();
+	m_u214_cra_output = u214_control_a_r();
+	m_u215_crb_output = u215_sonar_echo_r();
+	m_u214_ddr_a_output = m_u214_ddr_a;
+	m_u214_ddr_b_output = m_u214_ddr_b;
+	m_u215_ddr_a_output = m_u215_ddr_a;
+	m_u215_ddr_b_output = m_u215_ddr_b;
+}
+
 void herojr_state::machine_start()
 {
 	m_driver_trace = driver_trace_enabled("herojr");
@@ -552,6 +613,11 @@ void herojr_state::machine_start()
 	m_u214_control_b_output.resolve();
 	m_u214_port_b_output.resolve();
 	m_u215_port_b_output.resolve();
+	m_u214_ddr_a_output.resolve();
+	m_u214_ddr_b_output.resolve();
+	m_u215_ddr_a_output.resolve();
+	m_u214_cra_output.resolve();
+	m_u215_crb_output.resolve();
 	m_u215_ddr_b_output.resolve();
 	m_rs232_status_output.resolve();
 	m_rs232_data_output.resolve();
@@ -566,6 +632,7 @@ void herojr_state::machine_start()
 
 	save_item(NAME(m_u214_port_a));
 	save_item(NAME(m_u214_port_b));
+	machine().save().register_postload(save_prepost_delegate(FUNC(herojr_state::restore_observers), this));
 	save_item(NAME(m_u214_ddr_a));
 	save_item(NAME(m_u214_ddr_b));
 	save_item(NAME(m_u214_control_a));
@@ -648,6 +715,16 @@ void herojr_state::reset_interface_state()
 	// port's passive pull-ups, so the matrix still reads released ($FF)
 	// before the ROM's $EB89-$EB95 init — same observable as the old
 	// $FF-latch convenience, now by the real mechanism.
+	change(drive, BIT(u214_port_b_driven(), 1), false, source::device);
+	change(direction, BIT(u214_port_b_driven(), 0), false, source::device);
+	change(init, BIT(m_u214_control_b, 3), false, source::device);
+	change(tick_flag, m_u214_ca1_flag, false, source::device);
+	change(wheel_flag, m_u214_cb1_flag, false, source::device);
+	change(echo_flag, m_sonar_echo_state, false, source::device);
+	change(request, m_speech_request, true, source::device);
+	change(ready, m_speech_request, true, source::device);
+	change(request_flag, m_speech_request_flag, false, source::device);
+	change(strobe, m_speech_strobe_state, false, source::device);
 	m_u214_port_a = 0x00;
 	m_u214_port_b = 0x00;
 	m_u214_ddr_a = 0x00;
@@ -711,6 +788,12 @@ void herojr_state::reset_interface_state()
 	m_u214_control_b_output = 0;
 	m_u214_port_b_output = 0;
 	m_u215_port_b_output = 0;
+	keypad_lines(source::device);
+	m_u214_ddr_a_output = 0;
+	m_u214_ddr_b_output = 0;
+	m_u215_ddr_a_output = 0;
+	m_u214_cra_output = 0;
+	m_u215_crb_output = 0;
 	m_u215_ddr_b_output = 0;
 	for (int port = 0; port < 8; port++)
 		m_port_outputs[port] = 0;
@@ -991,6 +1074,7 @@ INPUT_CHANGED_MEMBER(herojr_state::sensor_changed)
 		m_sonar_distance_output = data;
 		break;
 	case SENSOR_MOTION:
+		change(motion, !m_motion_detector_state, !BIT(data, 0), source::host);
 		m_motion_detector_state = BIT(data, 0);
 		m_motion_detector = m_motion_detector_state;
 		break;
@@ -1045,7 +1129,9 @@ u8 herojr_state::u214_port_a_r()
 	// and sonar-echo clears.
 	if (!machine().side_effects_disabled() && m_u214_ca1_flag)
 	{
+		change(tick_flag, true, false, source::bus);
 		m_u214_ca1_flag = 0;
+		m_u214_cra_output = u214_control_a_r();
 		update_irq_line();
 	}
 	driver_tracef("u214_port_a_r data=$%02X port_a=$%02X ddr_a=$%02X wheel_cb1_flag=%u", data, m_u214_port_a, m_u214_ddr_a, m_u214_cb1_flag);
@@ -1105,6 +1191,7 @@ u8 herojr_state::u214_port_b_r()
 	// sonar-echo and U214 CA1 clears.
 	if (!machine().side_effects_disabled() && m_u214_cb1_flag)
 	{
+		change(wheel_flag, true, false, source::bus);
 		m_u214_cb1_flag = 0;
 		m_wheel_feedback = 0;
 		update_irq_line();
@@ -1200,6 +1287,8 @@ void herojr_state::update_steering_position(u8 data)
 // odometer counts pulses, spec §5.1/§5.2).
 void herojr_state::emit_wheel_pulse()
 {
+	change(pulse, false, true, source::device);
+	change(wheel_flag, m_u214_cb1_flag, true, source::device);
 	m_u214_cb1_flag = 1;
 	m_wheel_feedback = 1;
 	update_irq_line();
@@ -1236,9 +1325,15 @@ void herojr_state::u214_port_a_w(u8 data)
 	if (!BIT(m_u214_control_a, 2))
 	{
 		m_u214_ddr_a = data;
+		m_u214_ddr_a_output = data;
+		keypad_lines(source::bus);
 		return;
 	}
-	m_u214_port_a = data;
+	if (m_u214_port_a != data)
+	{
+		m_u214_port_a = data;
+		keypad_lines(source::bus);
+	}
 }
 
 // $D821 write, CRB-routed like any 6821: CRB.2 = 0 targets DDRB — the
@@ -1258,6 +1353,7 @@ void herojr_state::u214_port_b_w(u8 data)
 	if (!BIT(m_u214_control_b, 2))
 	{
 		m_u214_ddr_b = data;
+		m_u214_ddr_b_output = data;
 		driver_tracef("u214_port_b_w ddr data=$%02X port_b=$%02X", data, m_u214_port_b);
 	}
 	else
@@ -1271,7 +1367,12 @@ void herojr_state::apply_u214_port_b_lines(u8 previous_driven)
 {
 	const u8 driven = u214_port_b_driven();
 	m_u214_port_b_output = driven;
+	change(drive, BIT(previous_driven, 1), BIT(driven, 1), source::bus);
+	change(direction, BIT(previous_driven, 0), BIT(driven, 0), source::bus);
+	u8 const limits = steering_limit_mask();
 	update_steering_position(driven);
+	if (limits != steering_limit_mask())
+		keypad_lines(source::bus);
 	if ((driven & 0x3e) != 0)
 	{
 		m_drive_activity_count++;
@@ -1337,6 +1438,7 @@ u8 herojr_state::u214_control_b_r()
 void herojr_state::u214_control_a_w(u8 data)
 {
 	m_u214_control_a = data & 0x3f;
+	m_u214_cra_output = u214_control_a_r();
 	// CA2 (pin 39) drives the U222 sleep latch — the ROM's $EC2F CRA = $37
 	// write is the physical sleep entry (G2J-08). If it fires, the machine
 	// is latched off before the write below matters (state loss).
@@ -1352,6 +1454,7 @@ void herojr_state::u214_control_b_w(u8 data)
 	const u8 previous_control = m_u214_control_b;
 	m_u214_control_b = data & 0x3f;
 	m_u214_control_b_output = m_u214_control_b;
+	change(init, BIT(previous_control, 3), BIT(data, 3), source::bus);
 	if (!BIT(previous_control, 3) && BIT(m_u214_control_b, 3))
 		arm_sonar_cycle();
 	// CRB bit 0 gates IRQB* onto the shared CPU IRQ net (spec §5.1: the
@@ -1403,6 +1506,7 @@ void herojr_state::rtc_sqw_w(int state)
 	const u8 level = state ? 1 : 0;
 	if (level == m_rtc_sqw_level)
 		return;
+	change(sqw, m_rtc_sqw_level, level, source::device);
 	m_rtc_sqw_level = level;
 	m_rtc_sqw = m_rtc_sqw_level;
 	// The SQW pin itself is Vca-domain (U213 keeps running asleep), but
@@ -1414,7 +1518,9 @@ void herojr_state::rtc_sqw_w(int state)
 	const bool ca1_active_rising = BIT(m_u214_control_a, 1);
 	if ((ca1_active_rising && ca1_level) || (!ca1_active_rising && !ca1_level))
 	{
+		change(tick_flag, m_u214_ca1_flag, true, source::device);
 		m_u214_ca1_flag = 1;
+		m_u214_cra_output = u214_control_a_r();
 		update_irq_line();
 	}
 }
@@ -1447,6 +1553,7 @@ u8 herojr_state::u215_speech_data_r()
 
 	if (!machine().side_effects_disabled())
 	{
+		if (m_speech_request_flag) change(request_flag, true, false, source::bus);
 		m_speech_request_flag = 0;
 		m_speech_request_flag_output = 0;
 		update_irq_line();
@@ -1473,7 +1580,9 @@ u8 herojr_state::u215_speech_power_r()
 	// read (branch above) does not clear. Debugger/UI reads are guarded.
 	if (!machine().side_effects_disabled() && m_sonar_echo_state)
 	{
+		change(echo_flag, true, false, source::bus);
 		m_sonar_echo_state = 0;
+		m_u215_crb_output = u215_sonar_echo_r();
 		m_sonar_echo = 0;
 		driver_tracef("u215_speech_power_r cleared sonar echo flag (6821 IRQB1 clear-on-read)");
 	}
@@ -1528,6 +1637,7 @@ void herojr_state::u215_speech_data_w(u8 data)
 	if (!BIT(m_u215_control_a, 2))
 	{
 		m_u215_ddr_a = data;
+		m_u215_ddr_a_output = data;
 		const u8 driven = m_speech_data & m_u215_ddr_a;
 		m_port_outputs[0] = driven;
 		set_speech_data(driven);
@@ -1604,6 +1714,7 @@ void herojr_state::u215_speech_control_w(u8 data)
 	const u8 previous_strobe = m_speech_strobe_state;
 	const bool ca2_set_reset_output = BIT(data, 5) && BIT(data, 4);
 	const u8 requested_strobe = ca2_set_reset_output && BIT(data, 3) ? 1 : 0;
+	change(strobe, previous_strobe, requested_strobe, source::bus);
 	m_speech_strobe_state = requested_strobe;
 	m_speech_strobe = m_speech_strobe_state;
 	driver_tracef("u215_speech_control_w data=$%02X previous_control=$%02X control_a=$%02X strobe=%u previous_strobe=%u request_flag=%u", data, previous_control, m_u215_control_a, requested_strobe, previous_strobe, m_speech_request_flag);
@@ -1623,6 +1734,7 @@ void herojr_state::u215_speech_control_w(u8 data)
 void herojr_state::u215_sonar_echo_w(u8 data)
 {
 	m_u215_control_b = data & 0x3f;
+	m_u215_crb_output = u215_sonar_echo_r();
 }
 
 u8 herojr_state::rs232_r(offs_t offset)
@@ -1685,10 +1797,13 @@ void herojr_state::speech_request_w(int state)
 	// read clears it.
 	const u8 previous_request = m_speech_request;
 	m_speech_request = state ? 1 : 0;
+	change(request, previous_request, m_speech_request, source::device);
+	change(ready, previous_request, m_speech_request, source::device);
 	m_speech_ready = m_speech_request;
 	driver_tracef("speech_request_w state=%d previous=%u request=%u flag=%u control_a=$%02X", state, previous_request, m_speech_request, m_speech_request_flag, m_u215_control_a);
 	if (!previous_request && m_speech_request)
 	{
+		change(request_flag, m_speech_request_flag, true, source::device);
 		m_speech_request_flag = 1;
 		m_speech_request_flag_output = m_speech_request_flag;
 		update_irq_line();
@@ -1846,7 +1961,10 @@ TIMER_CALLBACK_MEMBER(herojr_state::sonar_echo_tick)
 		driver_tracef("sonar_echo_tick blanked distance=%u port_b=$%02X", m_sonar_distance_sample, m_u215_port_b);
 		return;
 	}
+	change(echo, true, false, source::device);
+	change(echo_flag, m_sonar_echo_state, true, source::device);
 	m_sonar_echo_state = 1;
+	m_u215_crb_output = u215_sonar_echo_r();
 	m_sonar_echo = 1;
 	m_sonar_echo_time_us = emulated_time_us(machine().time());
 }
@@ -1865,28 +1983,28 @@ DEVICE_IMAGE_LOAD_MEMBER(herojr_state::cart_load)
 
 static INPUT_PORTS_START(herojr)
 	PORT_START("KEY0")
-	PORT_BIT(0x08, IP_ACTIVE_HIGH, IPT_KEYPAD) PORT_NAME("RT-1") PORT_CODE(KEYCODE_0_PAD)
-	PORT_BIT(0x04, IP_ACTIVE_HIGH, IPT_KEYPAD) PORT_NAME("1") PORT_CODE(KEYCODE_1)
-	PORT_BIT(0x02, IP_ACTIVE_HIGH, IPT_KEYPAD) PORT_NAME("2") PORT_CODE(KEYCODE_2)
-	PORT_BIT(0x01, IP_ACTIVE_HIGH, IPT_KEYPAD) PORT_NAME("3") PORT_CODE(KEYCODE_3)
+	PORT_BIT(0x08, IP_ACTIVE_HIGH, IPT_KEYPAD) PORT_NAME("RT-1") PORT_CODE(KEYCODE_0_PAD) PORT_CHANGED_MEMBER(DEVICE_SELF, FUNC(herojr_state::key_changed), 0)
+	PORT_BIT(0x04, IP_ACTIVE_HIGH, IPT_KEYPAD) PORT_NAME("1") PORT_CODE(KEYCODE_1) PORT_CHANGED_MEMBER(DEVICE_SELF, FUNC(herojr_state::key_changed), 0)
+	PORT_BIT(0x02, IP_ACTIVE_HIGH, IPT_KEYPAD) PORT_NAME("2") PORT_CODE(KEYCODE_2) PORT_CHANGED_MEMBER(DEVICE_SELF, FUNC(herojr_state::key_changed), 0)
+	PORT_BIT(0x01, IP_ACTIVE_HIGH, IPT_KEYPAD) PORT_NAME("3") PORT_CODE(KEYCODE_3) PORT_CHANGED_MEMBER(DEVICE_SELF, FUNC(herojr_state::key_changed), 0)
 
 	PORT_START("KEY1")
-	PORT_BIT(0x08, IP_ACTIVE_HIGH, IPT_KEYPAD) PORT_NAME("SING / 4") PORT_CODE(KEYCODE_4)
-	PORT_BIT(0x04, IP_ACTIVE_HIGH, IPT_KEYPAD) PORT_NAME("PLAY / 5") PORT_CODE(KEYCODE_5)
-	PORT_BIT(0x02, IP_ACTIVE_HIGH, IPT_KEYPAD) PORT_NAME("HELP / 6") PORT_CODE(KEYCODE_6)
-	PORT_BIT(0x01, IP_ACTIVE_HIGH, IPT_KEYPAD) PORT_NAME("SPEAK / 7") PORT_CODE(KEYCODE_7)
+	PORT_BIT(0x08, IP_ACTIVE_HIGH, IPT_KEYPAD) PORT_NAME("SING / 4") PORT_CODE(KEYCODE_4) PORT_CHANGED_MEMBER(DEVICE_SELF, FUNC(herojr_state::key_changed), 0)
+	PORT_BIT(0x04, IP_ACTIVE_HIGH, IPT_KEYPAD) PORT_NAME("PLAY / 5") PORT_CODE(KEYCODE_5) PORT_CHANGED_MEMBER(DEVICE_SELF, FUNC(herojr_state::key_changed), 0)
+	PORT_BIT(0x02, IP_ACTIVE_HIGH, IPT_KEYPAD) PORT_NAME("HELP / 6") PORT_CODE(KEYCODE_6) PORT_CHANGED_MEMBER(DEVICE_SELF, FUNC(herojr_state::key_changed), 0)
+	PORT_BIT(0x01, IP_ACTIVE_HIGH, IPT_KEYPAD) PORT_NAME("SPEAK / 7") PORT_CODE(KEYCODE_7) PORT_CHANGED_MEMBER(DEVICE_SELF, FUNC(herojr_state::key_changed), 0)
 
 	PORT_START("KEY2")
-	PORT_BIT(0x08, IP_ACTIVE_HIGH, IPT_KEYPAD) PORT_NAME("GAB / 8") PORT_CODE(KEYCODE_8)
-	PORT_BIT(0x04, IP_ACTIVE_HIGH, IPT_KEYPAD) PORT_NAME("POET / 9") PORT_CODE(KEYCODE_9)
-	PORT_BIT(0x02, IP_ACTIVE_HIGH, IPT_KEYPAD) PORT_NAME("DEMO / A") PORT_CODE(KEYCODE_A)
-	PORT_BIT(0x01, IP_ACTIVE_HIGH, IPT_KEYPAD) PORT_NAME("GUARD / B") PORT_CODE(KEYCODE_B)
+	PORT_BIT(0x08, IP_ACTIVE_HIGH, IPT_KEYPAD) PORT_NAME("GAB / 8") PORT_CODE(KEYCODE_8) PORT_CHANGED_MEMBER(DEVICE_SELF, FUNC(herojr_state::key_changed), 0)
+	PORT_BIT(0x04, IP_ACTIVE_HIGH, IPT_KEYPAD) PORT_NAME("POET / 9") PORT_CODE(KEYCODE_9) PORT_CHANGED_MEMBER(DEVICE_SELF, FUNC(herojr_state::key_changed), 0)
+	PORT_BIT(0x02, IP_ACTIVE_HIGH, IPT_KEYPAD) PORT_NAME("DEMO / A") PORT_CODE(KEYCODE_A) PORT_CHANGED_MEMBER(DEVICE_SELF, FUNC(herojr_state::key_changed), 0)
+	PORT_BIT(0x01, IP_ACTIVE_HIGH, IPT_KEYPAD) PORT_NAME("GUARD / B") PORT_CODE(KEYCODE_B) PORT_CHANGED_MEMBER(DEVICE_SELF, FUNC(herojr_state::key_changed), 0)
 
 	PORT_START("KEY3")
-	PORT_BIT(0x08, IP_ACTIVE_HIGH, IPT_KEYPAD) PORT_NAME("ALARM / C") PORT_CODE(KEYCODE_C)
-	PORT_BIT(0x04, IP_ACTIVE_HIGH, IPT_KEYPAD) PORT_NAME("PLAN / D") PORT_CODE(KEYCODE_D)
-	PORT_BIT(0x02, IP_ACTIVE_HIGH, IPT_KEYPAD) PORT_NAME("SET UP / E") PORT_CODE(KEYCODE_E)
-	PORT_BIT(0x01, IP_ACTIVE_HIGH, IPT_KEYPAD) PORT_NAME("ENTER / F") PORT_CODE(KEYCODE_F)
+	PORT_BIT(0x08, IP_ACTIVE_HIGH, IPT_KEYPAD) PORT_NAME("ALARM / C") PORT_CODE(KEYCODE_C) PORT_CHANGED_MEMBER(DEVICE_SELF, FUNC(herojr_state::key_changed), 0)
+	PORT_BIT(0x04, IP_ACTIVE_HIGH, IPT_KEYPAD) PORT_NAME("PLAN / D") PORT_CODE(KEYCODE_D) PORT_CHANGED_MEMBER(DEVICE_SELF, FUNC(herojr_state::key_changed), 0)
+	PORT_BIT(0x02, IP_ACTIVE_HIGH, IPT_KEYPAD) PORT_NAME("SET UP / E") PORT_CODE(KEYCODE_E) PORT_CHANGED_MEMBER(DEVICE_SELF, FUNC(herojr_state::key_changed), 0)
+	PORT_BIT(0x01, IP_ACTIVE_HIGH, IPT_KEYPAD) PORT_NAME("ENTER / F") PORT_CODE(KEYCODE_F) PORT_CHANGED_MEMBER(DEVICE_SELF, FUNC(herojr_state::key_changed), 0)
 
 	PORT_START("LIGHT")
 	PORT_ADJUSTER(50, "Light level") PORT_CHANGED_MEMBER(DEVICE_SELF, FUNC(herojr_state::sensor_changed), herojr_state::SENSOR_LIGHT)

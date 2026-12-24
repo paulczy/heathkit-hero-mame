@@ -1025,7 +1025,7 @@ local function get_capabilities()
     systemDescription = system_description(),
     sessionToken = os.getenv("HEATHKIT_HERO_SESSION_TOKEN"),
     engineBuild = emu.hero_engine_build and emu.hero_engine_build(),
-    pluginBuild = "hero-bridge-step4",
+    pluginBuild = "hero-bridge-evidence4",
     stopSequence = stop_sequence,
     inspectMaxBytes = inspect_limit,
     protocolVersion = 1,
@@ -1330,34 +1330,15 @@ local function get_io_state()
   local main_drive = indexed_output_value(port_prefix, 5)
   local arm_select_speech_clock = indexed_output_value(port_prefix, 6)
   local system_select = indexed_output_value(port_prefix, 7)
-  -- Side-effect adjudication for the herojr io snapshot, which runs every
-  -- frame while a client is connected (hero-jr-rtc-spec.md §3.3). Each
-  -- address is bus-read ONLY if the driver's read handler is provably free
-  -- of model side effects; otherwise it is composed from driver outputs:
-  --   $D821 u214_port_b_r    — SIDE-EFFECTFUL since the adc-encoder spec
-  --         §7.1 remediation (2026-07-05): a Peripheral Register B read
-  --         clears the latched IRQB1 wheel-encoder flag, per 6821 rule —
-  --         composed, herojr_d821_snapshot (the recompose the earlier
-  --         audit reserved for the day U214 grew latched flags).
-  --   $D822 u214_control_a_r — pure (CRA | latched IRQA1); 6821 control-
-  --         register reads never clear flags — safe bus read.
-  --   $D823 u214_control_b_r — pure since the §7.1 remediation (CRB |
-  --         latched IRQB1; the old read-advancing sample counter is
-  --         retired): still composed, herojr_d823_snapshot, to keep the
-  --         observer output-driven.
-  --   $D841 u215_speech_power_r — SIDE-EFFECTFUL (clears the latched
-  --         sonar-echo flag per 6821 IRQB1 clear-on-read, sonar spec §3.2
-  --         item 3): composed, herojr_d841_snapshot.
-  --   $D843 u215_sonar_echo_r — pure (CRB latch | echo flag); a CRB read
-  --         does NOT clear IRQB1 (6821 datasheet, sonar spec §3.2 item 3
-  --         adjudication) — safe bus read.
+  -- Junior snapshots use driver outputs and the switch input only.
+  -- In particular, no PIA data read may acknowledge an interrupt.
   local herojr_d821 = prefix == "herojr" and herojr_d821_snapshot() or 0
-  local herojr_d822 = prefix == "herojr" and inspect_u8(0xd822) or 0
+  local herojr_d822 = prefix == "herojr" and output_value("herojr_u214_cra") or 0
   local herojr_d823 = prefix == "herojr" and herojr_d823_snapshot() or 0
   local herojr_driven = prefix == "herojr" and output_value("herojr_u215_port_b") or 0
   local herojr_d841 = prefix == "herojr" and herojr_d841_snapshot(herojr_driven) or 0
   local herojr_d842 = prefix == "herojr" and herojr_d842_snapshot(port_prefix, speech_prefix) or 0
-  local herojr_d843 = prefix == "herojr" and inspect_u8(0xd843) or 0
+  local herojr_d843 = prefix == "herojr" and output_value("herojr_u215_crb") or 0
   local sensors = sensor_state
   if prefix == "herojr" then
     sensors = {}
@@ -2631,7 +2612,22 @@ local handlers = {
     debugger_manager():command("gtime " .. tostring(ms))
     return {}
   end,
-  get_io_state = function() return get_io_state() end,
+  get_io_state = function()
+    local state = get_io_state()
+    -- Explicit reads only. Keep stamps out of frame polling and event deduplication.
+    if state.herojr and cpu_debug_available() then
+      local output = manager.machine.output
+      local changes = cpu_debug():hero_signals()
+      state.herojr.evidence = {
+        directions = {
+          u214A = output:get_value("herojr_u214_ddr_a"), u214B = output:get_value("herojr_u214_ddr_b"),
+          u215A = output:get_value("herojr_u215_ddr_a"), u215B = output:get_value("herojr_u215_ddr_b")
+        },
+        changes = next(changes) and changes or nil
+      }
+    end
+    return state
+  end,
   set_sensor = set_sensor,
   press_key = press_key,
   release_key = release_key,

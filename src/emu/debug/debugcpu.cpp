@@ -523,7 +523,7 @@ device_debug::device_debug(device_t &device)
 	m_hero_cpu = (system == "hero1" || system == "herojr") && std::string_view(device.tag()) == ":maincpu";
 
 	if (m_hero_cpu)
-		device.machine().save().register_postload(save_prepost_delegate(FUNC(device_debug::hero_clear_frames), this));
+		device.machine().save().register_postload(save_prepost_delegate(FUNC(device_debug::hero_after_load), this));
 
 	// find out which interfaces we have to work with
 	device.interface(m_exec);
@@ -922,6 +922,36 @@ void device_debug::hero_dispatch(offs_t pc, bool hooked)
 	}
 }
 
+void device_debug::hero_after_load()
+{
+	hero_clear_frames();
+	m_hero.signals = {};
+}
+
+bool device_debug::hero_instruction() const
+{
+	auto &machine = m_device.machine();
+	return !m_hero.interrupt && m_exec->executing() && !machine.side_effects_disabled() &&
+		!machine.debugger().cpu().within_instruction_hook() && m_hero.cycles == m_exec->total_cycles();
+}
+
+void device_debug::hero_signal(unsigned slot, char const *name, bool level, hero_source source)
+{
+	auto &machine = m_device.machine();
+	auto &row = m_hero.signals.at(slot);
+	row = { name, source == hero_source::device ? "device" : "host", machine.time().as_ticks(1000000), {}, level };
+	if (source == hero_source::bus)
+	{
+		if (hero_instruction())
+		{
+			row.cause = "instruction";
+			row.pc = m_hero.pc;
+		}
+		else if (m_exec->executing() && !machine.debugger().cpu().within_instruction_hook())
+			row.cause = "unknown";
+	}
+}
+
 void device_debug::hero_clear_frames()
 {
 	auto &s = m_hero.stack;
@@ -990,8 +1020,7 @@ void device_debug::hero_stack(char const *kind, u16 sp, u16 pc, u16 x, u8 a, u8 
 	}
 	auto &machine = m_device.machine();
 	hero_frame f{ kind, {}, sp, { cc, b, a, u8(x >> 8), u8(x), u8(pc >> 8), u8(pc) }, ++s.sequence, 0 };
-	if (!m_hero.interrupt && m_exec->executing() && !machine.side_effects_disabled() &&
-		!machine.debugger().cpu().within_instruction_hook() && m_hero.cycles == m_exec->total_cycles())
+	if (hero_instruction())
 		f.pc = m_hero.pc;
 
 	if (op == "LDS" || op == "TXS")
