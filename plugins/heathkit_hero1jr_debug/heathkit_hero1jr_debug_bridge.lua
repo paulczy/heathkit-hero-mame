@@ -416,6 +416,8 @@ local supported_commands = {
   "clear_breakpoint",
   "set_read_watchpoint",
   "clear_read_watchpoint",
+  "set_write_watchpoint",
+  "clear_write_watchpoint",
   "continue",
   "pause",
   "pause_for_setup",
@@ -500,7 +502,7 @@ end
 local function ensure_debugger_stopped_for_watchpoint(action)
   local state = manager.machine.debugger and manager.machine.debugger.execution_state or "unknown"
   if state ~= "stop" then
-    error(action .. " requires debugger state stop; call pause_for_setup before changing read watchpoints")
+    error(action .. " requires debugger state stop; call pause_for_setup before changing watchpoints")
   end
 end
 
@@ -794,6 +796,29 @@ end
 local drop_framing_state, release_client_stops
 local fresh_stop_client
 
+-- stop_hook leaves a deferred break RUNNING. Only the bridge writes
+-- STOPPED between slices. A UI hard pause changes neither of these facts.
+local bridge_hold
+local function end_hold()
+  if bridge_hold then bridge_hold:unsubscribe() end
+  bridge_hold = nil
+end
+
+local function hold_cpu()
+  -- A UI unpause can also end a held timeslice. Only ordinary frames
+  -- notify before the next slice, never a debugger display refresh.
+  bridge_hold = bridge_hold or emu.add_machine_frame_notifier(function()
+    if not manager.machine.paused then end_hold() end
+  end)
+  debugger_manager().execution_state = "stop"
+  emu.pause()
+end
+
+local function release_cpu()
+  end_hold()
+  emu.unpause()
+end
+
 local function drop_client(client)
   if clients[1] ~= client then return end
   table.remove(clients, 1)
@@ -817,7 +842,7 @@ local function drop_client(client)
   -- The stop scan runs before receive. EOF or a failed send in that same
   -- pump can otherwise strand a just-triggered private halt with no observer.
   if fresh_stop_client == client and debugger_manager().execution_state == "stop" then
-    emu.unpause()
+    release_cpu()
     cpu_debug():go()
   end
   fresh_stop_client = nil
@@ -998,7 +1023,7 @@ local function get_capabilities()
     systemDescription = system_description(),
     sessionToken = os.getenv("HEATHKIT_HERO_SESSION_TOKEN"),
     engineBuild = emu.hero_engine_build and emu.hero_engine_build(),
-    pluginBuild = "hero-bridge-load2",
+    pluginBuild = "hero-bridge-evidence1-r1",
     stopSequence = stop_sequence,
     inspectMaxBytes = inspect_limit,
     protocolVersion = 1,
@@ -1673,6 +1698,7 @@ local function broadcast_stop(payload)
       end
     end
     check_owners(payload)
+    for _, hit in ipairs(payload.hits or {}) do check_owners(hit) end
     for _, cause in ipairs(payload.otherReasons or {}) do check_owners(cause) end
   end
   broadcast_io_changed(true)
@@ -1700,7 +1726,8 @@ local function describe_point(point)
   local owners = {}
   for _, owner in pairs(point.owners) do owners[#owners + 1] = owner end
   table.sort(owners, function(a, b) return owner_key(a) < owner_key(b) end)
-  return { kind = point.kind, addr = point.addr, index = point.index, owners = owners }
+  return { kind = point.kind, addr = point.addr, index = point.index, owners = owners,
+    indices = #point.indices > 1 and point.indices or nil }
 end
 
 local reset_points
@@ -1709,14 +1736,33 @@ local reset_points
 local program_watchpoints_allocated = false
 local function native_points(kind)
   if kind == "execution" then return cpu_debug():bplist() end
-  if kind == "read" and program_watchpoints_allocated then return cpu_debug():wplist(program_space()) end
+  if program_watchpoints_allocated then return cpu_debug():wplist(program_space()) end
   return {}
 end
 
 local function forget_point(point)
-  stops[point.kind][point.addr], by_index[point.kind][point.index] = nil, nil
-  if reset_points then reset_points[point.kind][point.index] = nil end
+  stops[point.kind][point.addr] = nil
+  for _, index in ipairs(point.indices) do
+    by_index[point.kind][index] = nil
+    if reset_points then reset_points[point.kind == "execution" and "execution" or "watch"][index] = nil end
+  end
   stop_revision = stop_revision + point.count
+end
+
+local function clear_native(point, explicit)
+  local kind, failure = point.kind
+  for _, index in ipairs(point.indices) do
+    if kind == "execution" then cpu_debug():bpclear(index) else cpu_debug():wpclear(index) end
+    if native_points(kind)[index] then
+      local message = "native " .. kind .. " clear failed for index " .. index
+      -- Disarm the orphan and finish the group before rejecting a clear.
+      failure = message
+      if kind == "execution" then cpu_debug():bpdisable(index) else cpu_debug():wpdisable(index) end
+      emu.print_error(log_prefix() .. ": " .. message)
+    end
+  end
+  forget_point(point)
+  if failure and explicit then error(failure) end
 end
 
 local function list_stops()
@@ -1724,16 +1770,20 @@ local function list_stops()
   for kind, addresses in pairs(stops) do
     local native = native_points(kind)
     for addr, point in pairs(addresses) do
-      local entry = native[point.index]
-      if not entry then
-        forget_point(point)
-      else
-        assert(entry.address == addr and entry.index == point.index, "wrong managed " .. kind)
-        assert(kind == "execution" or (entry.type == "r" and entry.length == 1), "wrong native watchpoint")
-        local item = describe_point(point)
-        item.enabled = entry.enabled
-        points[#points + 1] = item
+      local item = describe_point(point)
+      item.enabled = true
+      for i, index in ipairs(point.indices) do
+        local entry = native[index]
+        if not entry then
+          clear_native(point)
+          item = nil
+          break
+        end
+        assert(entry.address == addr + (i-1)*0x800 and entry.index == index, "wrong managed " .. kind)
+        assert(kind == "execution" or (entry.type == kind:sub(1, 1) and entry.length == 1), "wrong native watchpoint")
+        item.enabled = item.enabled and entry.enabled
       end
+      if item then points[#points + 1] = item end
     end
   end
   local stopped = debugger_manager().execution_state == "stop"
@@ -1743,14 +1793,25 @@ local function list_stops()
     stopped = stopped, stop = stopped and last_stop or nil }
 end
 
-local function acquire_stop(kind, addr, owner)
+local function acquire_stop(kind, addr, owner, copies)
   local point = stops[kind][addr]
   if not point then
-    local index = kind == "execution" and cpu_debug():bpset(addr, "", "")
-      or cpu_debug():wpset(program_space(), "r", addr, 1, "", "")
-    if kind == "read" then program_watchpoints_allocated = true end
-    point = { kind = kind, addr = addr, index = index, owners = {}, count = 0 }
-    stops[kind][addr], by_index[kind][index] = point, point
+    point = { kind = kind, addr = addr, indices = {}, owners = {}, count = 0 }
+    local ok, failure = pcall(function()
+      for i = 1, copies or 1 do
+        local index = kind == "execution" and cpu_debug():bpset(addr, "", "")
+          or cpu_debug():wpset(program_space(), kind:sub(1, 1), addr + (i-1)*0x800, 1, "", "")
+        assert(index and index > 0, "native " .. kind .. " set failed")
+        point.indices[i] = index
+        if kind ~= "execution" then program_watchpoints_allocated = true end
+      end
+    end)
+    if not ok then
+      clear_native(point)
+      error(failure)
+    end
+    for _, index in ipairs(point.indices) do by_index[kind][index] = point end
+    point.index, stops[kind][addr] = point.indices[1], point
   end
   local key = owner_key(owner)
   if not point.owners[key] then
@@ -1764,18 +1825,7 @@ end
 local function release_stop(point, owner, explicit)
   local key = owner_key(owner)
   if not point or not point.owners[key] then return end
-  local kind, index = point.kind, point.index
-  if point.count == 1 then
-    if kind == "execution" then cpu_debug():bpclear(index) else cpu_debug():wpclear(index) end
-    if native_points(kind)[index] then
-      local message = "native " .. kind .. " clear failed for index " .. index
-      if explicit then error(message) end
-      -- No caller to reject during teardown or hit consumption. Disarm the orphan.
-      if kind == "execution" then cpu_debug():bpdisable(index) else cpu_debug():wpdisable(index) end
-      emu.print_error(log_prefix() .. ": " .. message)
-    end
-    return forget_point(point)
-  end
+  if point.count == 1 then return clear_native(point, explicit) end
   point.owners[key] = nil
   point.count = point.count - 1
   stop_revision = stop_revision + 1
@@ -1783,11 +1833,20 @@ end
 
 local function stop_handler(kind, setting)
   local read = kind == "read"
-  local name = (setting and "set_" or "clear_") .. (read and "read_watchpoint" or "breakpoint")
+  local watch = kind ~= "execution"
+  local name = (setting and "set_" or "clear_") .. (watch and kind .. "_watchpoint" or "breakpoint")
   return function(params)
-    local addr = assert(params.addr, name .. " requires addr") & 0xffff
+    local addr, copies = assert(params.addr, name .. " requires addr"), 1
+    if kind == "write" then
+      local jr = system_name() == "herojr"
+      local top = jr and junior_facts() or nil
+      local limit = system_name() == "hero1" and 0xfff or top == 0x7ff and 0x1fff or top == 0x3fff and top
+      assert(limit and math.type(addr) == "integer" and addr >= 0 and addr <= limit,
+        jr and "Write watches require fitted RAM." or "HERO 1 write watches cover $0000–$0FFF. Expansion RAM is not supported yet.")
+      if top == 0x7ff then addr, copies = addr & top, 4 end
+    else addr = addr & 0xffff end
     local point = stops[kind][addr]
-    if read and (setting or point) then ensure_debugger_stopped_for_watchpoint(name) end
+    if watch and (setting or point) then ensure_debugger_stopped_for_watchpoint(name) end
     local spec = params.owner
     local owner = { socket = params.owner and socket_id or 0, type = "binding", id = "" }
     if spec then
@@ -1799,11 +1858,11 @@ local function stop_handler(kind, setting)
       owner.type = "request"
     end
     if setting then
-      point = acquire_stop(kind, addr, owner)
+      point = acquire_stop(kind, addr, owner, copies)
     else
       release_stop(point, owner, true)
     end
-    return { revision = stop_revision, [read and "watchpoint" or "breakpoint"] = point and point.index }
+    return { revision = stop_revision, [watch and "watchpoint" or "breakpoint"] = point and point.index }
   end
 end
 
@@ -1834,7 +1893,7 @@ local function resume()
   if visible_socket == socket_id and last_stop then
     cpu_debug():hero_resume(get_register("pc"))
   end
-  emu.unpause()
+  release_cpu()
   cpu_debug():go()
 end
 
@@ -2297,7 +2356,8 @@ end
 local function hold_points()
   if reset_points then return end -- a second RESET extends the same hold
   reset_points = {}
-  for _, kind in ipairs({"execution", "read"}) do
+  -- MAME shares one native program vector between reads and writes.
+  for _, kind in ipairs({"execution", "watch"}) do
     local saved = {}
     for index, entry in pairs(native_points(kind)) do
       saved[index] = entry.enabled
@@ -2377,7 +2437,7 @@ local function reset_machine(params)
   else
     manager.machine:soft_reset()
   end
-  emu.unpause()
+  release_cpu()
   cpu_debug():go()
   broadcast_event("mutation", { command = "reset_machine" })
   broadcast_io_changed(true)
@@ -2387,18 +2447,39 @@ local function reset_machine(params)
   return DEFER_RESPONSE
 end
 
--- Reserve write for #10. No write stops can be armed yet.
 local stop_priority = { robotLanguageRead = 1, write = 1, breakpoint = 2,
   pause = 3, step = 4, runFor = 4, entry = 5 }
 
--- Snapshot every ID and owner before clearing either trigger.
-local function report_halt(read, execution, pause)
+-- Keep the native order. A later hit (including an interrupt push) must
+-- neither replace the first access nor lose its own one-shot owners.
+local function watch_cause(wp, pc)
+  local latch, hits = cpu_debug():hero_hits(), {}
+  local mirrored = system_name() == "herojr" and junior_facts() == 0x7ff
+  if #latch == 0 and wp and by_index.write[wp.index] then
+    -- CPU reset cleared the evidence between the write and this halt.
+    latch[1] = { kind = "write", index = wp.index, address = wp.address,
+      value = debugger_manager().wpdata & 0xff, cause = "unknown" }
+  end
+  for _, h in ipairs(latch) do
+    local point = by_index[h.kind][h.index]
+    if point then
+      local physical = mirrored and h.address < 0x2000 and (h.address & 0x7ff) or h.address
+      hits[#hits + 1] = { kind = h.kind, addr = h.address, physicalAddress = physical, width = 1,
+        watchpoint = h.index, owners = describe_point(point).owners, value = h.value, oldValue = h.oldValue,
+        cause = h.cause, opcodePc = h.opcodePc }
+    end
+  end
+  local first = hits[1]
+  if not first then return end
+  return { reason = first.kind == "read" and "robotLanguageRead" or "write", addr = first.addr,
+    pc = pc, value = first.value, watchpoint = first.watchpoint, owners = first.owners,
+    haltPc = pc, hits = hits, dropped = latch.dropped }
+end
+
+local function report_halt(wp, execution, pause)
   local pc = get_register("pc")
   local causes = {}
-  if read then
-    causes[1] = { reason = "robotLanguageRead", addr = read.addr, pc = pc,
-      value = debugger_manager().wpdata & 0xff, watchpoint = read.index, owners = describe_point(read).owners }
-  end
+  if not pause then causes[1] = watch_cause(wp, pc) end
   local temp = execution and temp_step_breakpoints[execution.index]
   if execution and (not temp or execution.count > 1) then
     causes[#causes + 1] = { reason = "breakpoint", addr = execution.addr,
@@ -2428,14 +2509,13 @@ local function report_halt(read, execution, pause)
   table.sort(causes, function(a, b) return stop_priority[a.reason] < stop_priority[b.reason] end)
   local primary = table.remove(causes, 1)
   if #causes > 0 then primary.otherReasons = causes end
-  debugger_manager().execution_state = "stop"
-  emu.pause()
+  hold_cpu()
   last_stop_pc = pc
   if not pause then reset_ack_stop_seen = true end
   cancel_step()
-  if read then
-    for _, owner in ipairs(primary.owners) do
-      if owner.type == "request" then release_stop(read, owner) end
+  for _, hit in ipairs(primary.hits or {}) do
+    for _, owner in ipairs(hit.owners) do
+      if owner.type == "request" then release_stop(by_index.read[hit.watchpoint], owner) end
     end
   end
   broadcast_stop(primary)
@@ -2458,6 +2538,8 @@ local handlers = {
   clear_breakpoint = stop_handler("execution", false),
   set_read_watchpoint = stop_handler("read", true),
   clear_read_watchpoint = stop_handler("read", false),
+  set_write_watchpoint = stop_handler("write", true),
+  clear_write_watchpoint = stop_handler("write", false),
   continue = function()
     trace("continue request pc=" .. trace_address(get_register("pc")))
     cancel_step()
@@ -2478,8 +2560,7 @@ local handlers = {
     fresh_stop_client = nil
     trace("pause_for_setup request pc=" .. trace_address(get_register("pc")))
     cancel_step()
-    debugger_manager().execution_state = "stop"
-    emu.pause()
+    hold_cpu()
     broadcast_io_changed(true)
     if params.entry and visible_socket ~= socket_id then return number_stop({ reason = "entry", addr = get_register("pc") }) end
     return {}
@@ -2513,7 +2594,7 @@ local handlers = {
     pending_step_reason = "runFor"
     timer_start_pc = get_register("pc")
     timer_seen_run = false
-    emu.unpause()
+    release_cpu()
     debugger_manager():command("gtime " .. tostring(ms))
     return {}
   end,
@@ -2574,7 +2655,7 @@ end
 
 handlers.equipment_write = handlers.write_mem
 local guarded = { continue = true, step_in = true, step_over = true, step_out = true,
-  run_for_ms = true, reset_machine = true, set_breakpoint = true, set_read_watchpoint = true }
+  run_for_ms = true, reset_machine = true, set_breakpoint = true, set_read_watchpoint = true, set_write_watchpoint = true }
 
 -- Returns false when the client's socket is no longer writable (the caller
 -- closes and drops it); a torn response line must never stay half-sent.
@@ -2784,7 +2865,7 @@ local function poll()
     end
     autostart_monitor_pending = false
     manager.machine:soft_reset()
-    emu.unpause()
+    release_cpu()
     cpu_debug():go()
     emu.print_info(log_prefix() .. ": autostarted HERO ROM monitor at reset vector $" .. string.format("%04X", vector))
   end
@@ -2808,16 +2889,12 @@ local function poll()
   -- Both native accessors are read-once. Never infer a hit from a PC
   -- match, and never consume either pointer after releasing its owner.
   if manager.machine.debugger and manager.machine.debugger.execution_state == "stop" then
-    local execution, read
-    if cpu_debug_available() then
+    if not bridge_hold and cpu_debug_available() then
       local bp = cpu_debug():triggered_breakpoint()
       local wp = cpu_debug():triggered_watchpoint()
-      execution = bp and by_index.execution[bp.index]
-      read = wp and by_index.read[wp.index]
-    end
-    -- During reset engage these triggers belong to the dying boot.
-    if not herojr_reset_release_at and (execution or read or pending_step_reason) then
-      report_halt(read, execution, false)
+      -- Drain both triggers even during RESET. Clearing the final point
+      -- can null wp while earlier accesses still have live owners.
+      if not herojr_reset_release_at then report_halt(wp, bp and by_index.execution[bp.index], false) end
     end
   elseif manager.machine.debugger and manager.machine.debugger.execution_state == "run" then
     if pending_step_reason == "runFor" then
