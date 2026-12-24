@@ -88,6 +88,7 @@ local socket_id, stop_revision, step_id = 0, 0, 0
 local step_edit
 local last_stop_pc = nil
 local last_io_state_encoded = nil
+local io_dirty = true
 local last_io_broadcast_time = 0
 local sensor_state = {
   sonarDistanceInches = 48,
@@ -884,6 +885,7 @@ local function number_stop(payload)
   return payload
 end
 local function broadcast_event(name, payload)
+  if name == "mutation" then io_dirty = true end
   event_sequence = event_sequence + 1
   local stamped = { event = name, sequence = event_sequence, payload = payload or {}, emulatedTimeSeconds = emulated_time_seconds() }
   for _, client in ipairs({ table.unpack(clients) }) do
@@ -1039,7 +1041,7 @@ local function get_capabilities()
     systemDescription = system_description(),
     sessionToken = os.getenv("HEATHKIT_HERO_SESSION_TOKEN"),
     engineBuild = emu.hero_engine_build and emu.hero_engine_build(),
-    pluginBuild = "hero-bridge-evidence5-r1",
+    pluginBuild = "hero-bridge-idle1-r1",
     stopSequence = stop_sequence,
     inspectMaxBytes = inspect_limit,
     protocolVersion = 1,
@@ -1630,6 +1632,7 @@ local function broadcast_io_changed(force)
 
   local state = get_io_state()
   local encoded = encode_json(state)
+  io_dirty = false
   if encoded ~= last_io_state_encoded then
     local now = emu.time()
     if not force and not manager.machine.paused and now < last_io_broadcast_time + 0.05 then
@@ -2784,6 +2787,8 @@ local function handle_request(client, line)
     return send_response(client, { id = request.id, ok = false, error = "Pause the active step before resuming." })
   end
   local success, result = xpcall(function() return handler(params) end, debug.traceback)
+  -- Bus reads can clear flags. Failed handlers can have made partial edits.
+  if not success or request.cmd == "read_mem" or request.cmd == "equipment_write" then io_dirty = true end
   if step_edit then report_halt(nil, nil, false) end
   trace("handler exit #" .. tostring(request.id) .. " " .. tostring(request.cmd)
     .. " success=" .. tostring(success) .. " deferred=" .. tostring(result == DEFER_RESPONSE)
@@ -2832,9 +2837,11 @@ drop_framing_state = function(client)
 end
 
 local function poll_client(client)
+  local received = false
   while true do
     local chunk, err, partial = client:receive(8192)
     local data, start = chunk or partial or "", 1
+    if #data > 0 then received = true end
     while start <= #data do
       local lf = data:find("\n", start, true)
       local prefix = receive_buffers[client] or ""
@@ -2856,7 +2863,7 @@ local function poll_client(client)
       end
       start = last + 1
     end
-    if not chunk then return err == "timeout" end
+    if not chunk then return err == "timeout", received end
   end
 end
 
@@ -2912,8 +2919,16 @@ local function bridge_ready_to_serve()
   return true
 end
 
-local function poll()
+local select_error_reported = false
+local function poll(repeated)
   fresh_stop_client = nil
+  -- Ordinary video updates call frame_done before periodic. Only the CPU
+  -- debugger loop repeats periodic alone, with emulated time frozen.
+  local idle = repeated and bridge_serving and bridge_hold and manager.machine.paused
+    and debugger_manager().execution_state == "stop" and not pending_key_release
+    and not pending_reset_ack and not herojr_reset_release_at
+    and not herojr_initial_sleep_pending and not autostart_monitor_pending
+  io_dirty = not idle
   if herojr_initial_sleep_pending and set_herojr_sleep_norm_field(false) then
     herojr_initial_sleep_pending = false
     emu.print_info(log_prefix() .. ": initialized HERO Jr Sleep/Norm switch to Sleep")
@@ -3040,6 +3055,7 @@ local function poll()
       -- Zero masks WSAECONNRESET in LuaSocket. Let select retry recv on
       -- a readable socket, with a timeout that truncates to zero microseconds.
       client:settimeout(1e-7)
+      idle = false
       if #clients >= 1 then
         -- G0-04 single-client bridge: the second concurrent client is
         -- actively refused — an explicit error line, then a deliberate
@@ -3057,6 +3073,7 @@ local function poll()
         -- client's own request/response round trip (the old `ready` event
         -- proved nothing a client could rely on and was deleted).
         socket_id = socket_id + 1
+        last_io_state_encoded = nil
         clients[#clients + 1] = client
       end
     end
@@ -3066,7 +3083,9 @@ local function poll()
   -- remove entries from `clients` while this loop runs, so a stale index
   -- would close an innocent client.
   for _, client in ipairs({ table.unpack(clients) }) do
-    if not poll_client(client) then
+    local connected, received = poll_client(client)
+    if received or not connected then idle = false end
+    if not connected then
       drop_client(client)
     end
   end
@@ -3088,14 +3107,30 @@ local function poll()
   end
 
   broadcast_phoneme_events()
-  broadcast_io_changed()
+  if io_dirty or last_io_state_encoded == nil then broadcast_io_changed() end
+  if idle and server then
+    -- All sends drain synchronously. Wake on accept, data or EOF and
+    -- return to MAME within 10 ms for scheduled events and shutdown.
+    local ok, err = pcall(socket_core.select, { server, clients[1] }, nil, 0.010)
+    if not ok and not select_error_reported then
+      select_error_reported = true
+      emu.print_error(log_prefix() .. ": idle select failed: " .. tostring(err))
+    end
+  end
 end
 
 function bridge.start()
   server = bind_tcp_server(host, port)
   server:settimeout(0)
-  emu.register_periodic(poll)
-  emu.register_frame_done(poll)
+  local repeated = false
+  emu.register_periodic(function()
+    poll(repeated)
+    repeated = true
+  end)
+  emu.register_frame_done(function()
+    repeated = false
+    poll(false)
+  end)
   -- Completion signal for the deferred reset_machine acknowledgement:
   -- running_machine::soft_reset() calls the machine-reset notifiers, so a
   -- count increment proves the scheduled reset actually executed.
