@@ -414,6 +414,7 @@ local supported_commands = {
   "list_stops",
   "set_stack_guard",
   "get_stack_frames",
+  "start_history", "stop_history", "clear_history", "read_history",
   "set_breakpoint",
   "clear_breakpoint",
   "set_read_watchpoint",
@@ -821,9 +822,22 @@ local function release_cpu()
   emu.unpause()
 end
 
+local function reset_history()
+  local ok, err = pcall(function()
+    if system_name() == "herojr" then
+      local d = cpu_debug()
+      assert(d:hero_history_stop(), "stop refused")
+      assert(d:hero_history_clear(), "clear refused")
+    end
+  end)
+  if not ok then pcall(function() emu.print_error(log_prefix() .. " history cleanup failed: " .. tostring(err)) end) end
+  return ok
+end
+
 local function drop_client(client)
   if clients[1] ~= client then return end
   table.remove(clients, 1)
+  reset_history()
   if pending_reset_ack and pending_reset_ack.client == client then
     pending_reset_ack = nil
   end
@@ -1025,7 +1039,7 @@ local function get_capabilities()
     systemDescription = system_description(),
     sessionToken = os.getenv("HEATHKIT_HERO_SESSION_TOKEN"),
     engineBuild = emu.hero_engine_build and emu.hero_engine_build(),
-    pluginBuild = "hero-bridge-evidence4",
+    pluginBuild = "hero-bridge-evidence5-r1",
     stopSequence = stop_sequence,
     inspectMaxBytes = inspect_limit,
     protocolVersion = 1,
@@ -2529,7 +2543,7 @@ local function get_stack_frames()
   if s.first then
     s.first.cause = s.first.pc or (s.first.kind == "interrupt" and "interrupt entry" or "unknown")
   end
-  return { stopSequence = stop_sequence, sp = get_register("sp"), frames = frames,
+  return { stopSequence = stop_sequence, sp = get_register("sp"), frames = frames, waiting = (get_register("wai") & 8) ~= 0,
     cleared = s.clears > 0, clears = s.clears, dropped = s.dropped, guarded = s.guarded > 0, first = s.first, count = s.count }
 end
 
@@ -2682,8 +2696,48 @@ local function answer_reset(ack, failure)
   return true
 end
 
+-- A page is a snapshot. Only the caller moves its cursor, after consuming it.
+local function history_debug(paused)
+  assert(system_name() == "herojr", "Execution history is only available on HERO Jr")
+  if paused then
+    assert(debugger_manager().execution_state == "stop" and manager.machine.paused and not pending_reset_ack,
+      "Pause HERO Jr before starting or reading history")
+  end
+  return cpu_debug()
+end
+
+function handlers.start_history()
+  local d = history_debug(true)
+  local page = assert(d:hero_history_read(0, 1), "History unavailable at this stop")
+  assert(not page.recording, "History is already recording")
+  local top = junior_facts()
+  assert(top == 0x07ff or top == 0x3fff, "Unknown HERO Jr RAM size")
+  assert(d:hero_history_start(top), "Cannot start history with this HERO Jr RAM configuration")
+  return { recording = true }
+end
+
+function handlers.stop_history()
+  assert(history_debug(false):hero_history_stop(), "Cannot stop history")
+  return { recording = false }
+end
+
+function handlers.clear_history()
+  assert(history_debug(false):hero_history_clear(), "Cannot clear history")
+  return { cleared = true }
+end
+
+function handlers.read_history(p)
+  local d = history_debug(true)
+  assert(type(p.from) == "number" and type(p.limit) == "number", "Supply history from and limit")
+  local page = assert(d:hero_history_read(p.from, p.limit), "Expected a sequence from 0 through next and a limit of 1 to 256")
+  local last = page.records[#page.records]
+  page.resume = last and last.sequence + 1 or page.next
+  return page
+end
+
 handlers.equipment_write = handlers.write_mem
-local guarded = { set_stack_guard = true, get_stack_frames = true, continue = true, step_in = true, step_over = true, step_out = true,
+local guarded = { start_history = true, stop_history = true, clear_history = true, read_history = true,
+  set_stack_guard = true, get_stack_frames = true, continue = true, step_in = true, step_over = true, step_out = true,
   run_for_ms = true, reset_machine = true, set_breakpoint = true, set_read_watchpoint = true, set_write_watchpoint = true }
 
 -- Returns false when the client's socket is no longer writable (the caller
@@ -2996,6 +3050,8 @@ local function poll()
           error = "bridge already has an active client; the HERO bridge is single-client"
         })
         pcall(function() client:close() end)
+      elseif not reset_history() then
+        pcall(function() client:close() end) -- never expose a previous session's history
       else
         -- No greeting event: the protocol's readiness contract is the
         -- client's own request/response round trip (the old `ready` event
@@ -3047,6 +3103,7 @@ function bridge.start()
     machine_reset_count = machine_reset_count + 1
   end)
   subscriptions[#subscriptions + 1] = emu.add_machine_stop_notifier(function()
+    if #clients > 0 then reset_history() end
     bridge_serving = false
     bridge_no_debugger_polls = 0
     for _, client in ipairs(clients) do
