@@ -1219,7 +1219,8 @@ void herojr_state::emit_wheel_pulse()
 	if (m_wheel_travel_accum >= 146)
 	{
 		m_wheel_travel_accum -= 146;
-		m_sonar_distance_sample = std::clamp(int(m_sonar_distance_sample) + (m_drive_direction ? 1 : -1), 0, 255);
+		// Sonar faces forward, and the ROM sets PB0 for forward travel.
+		m_sonar_distance_sample = std::clamp(int(m_sonar_distance_sample) + (m_drive_direction ? -1 : 1), 0, 255);
 		m_sonar_distance_output = m_sonar_distance_sample;
 	}
 }
