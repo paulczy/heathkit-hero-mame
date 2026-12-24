@@ -76,7 +76,7 @@ public:
 		char const *site = nullptr;
 		std::optional<bool> taken;
 		bool interrupt = false, waiting = false, ready = false;
-		bool over = false, out = false;
+		bool over = false, out = false, junior_over = false, fetched = false;
 		s64 depth = 0;
 		std::optional<u16> frame;
 		char const *outcome = nullptr;

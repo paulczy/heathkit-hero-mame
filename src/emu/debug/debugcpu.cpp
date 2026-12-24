@@ -876,6 +876,7 @@ bool device_debug::hero_arm(u64 id, std::string_view mode)
 		m_hero_step = {};
 		m_hero_step.id = id;
 		m_hero_step.over = mode == "over";
+		m_hero_step.junior_over = m_hero_step.over && std::string_view(m_device.machine().system().name) == "herojr";
 		m_hero_step.out = mode == "out";
 		auto &s = m_hero.stack;
 		// A retained frame gives a bound for local pulls. Never guess one from S.
@@ -900,7 +901,9 @@ bool device_debug::hero_arm(u64 id, std::string_view mode)
 void device_debug::hero_resume(offs_t pc)
 {
 	auto &cpu = m_device.machine().debugger().cpu();
-	if (m_hero_cpu && cpu.is_stopped() && !cpu.within_instruction_hook())
+	// A WAI stop is inside the wait hook, which never checked execution points.
+	if (m_hero_cpu && cpu.is_stopped() && (!cpu.within_instruction_hook() ||
+			(m_was_waiting && std::string_view(m_device.machine().system().name) == "herojr")))
 		m_hero_resume_pc = pc;
 }
 
@@ -912,7 +915,11 @@ void device_debug::hero_dispatch(offs_t pc, bool hooked)
 	m_hero.cycles = hooked ? m_exec->total_cycles() : ~u64(0);
 	++m_hero_serial;
 	if (m_hero_armed)
+	{
 		m_hero_step.pc = m_hero.pc;
+		if (!m_hero_step.depth)
+			m_hero_step.fetched = true;
+	}
 }
 
 void device_debug::hero_clear_frames()
@@ -955,16 +962,17 @@ void device_debug::hero_stack(char const *kind, u16 sp, u16 pc, u16 x, u8 a, u8 
 	if (m_hero_armed)
 	{
 		auto &step = m_hero_step;
-		if (step.over && !step.frame && op == "call")
+		// An IRQ can precede the first fetch. A call inside its handler is not our root.
+		if (step.over && !step.frame && !step.depth && (op == "call" || (step.junior_over && op == "SWI")))
 			step.frame = sp;
-		if (step.out || step.frame)
+		if (step.out || step.frame || step.junior_over)
 		{
 			if (op == "call" || op == "SWI" || op == "interrupt" || op == "accepted")
 				++step.depth;
 			else
 			{
 				bool const returning = op == "RTS" || op == "RTI";
-				if (returning)
+				if (returning && (step.out || step.depth))
 					--step.depth;
 				if (step.frame && op != "WAI" && (!returning || step.depth > (step.out ? -1 : 0))
 						&& (sp > *step.frame || (!sp && (op == "INS" || op == "PULA" || op == "PULB"))))
@@ -1118,6 +1126,13 @@ void device_debug::hero_boundary(offs_t pc, bool waiting)
 			if (waiting || step.depth != (step.out ? -1 : 0))
 				return;
 			step.outcome = step.out ? "out" : "over";
+		}
+		else if (step.junior_over && step.interrupt)
+		{
+			// RTI alone cannot complete Over if the original instruction has yet to run.
+			if (step.depth || !step.fetched)
+				return;
+			step.outcome = "resumed";
 		}
 		else if (m_hero_serial == step.before && !step.interrupt && !waiting)
 			return;
