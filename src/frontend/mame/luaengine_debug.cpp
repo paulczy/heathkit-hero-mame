@@ -417,6 +417,56 @@ void lua_engine::initialize_debug(sol::table &emu)
 	device_debug_type.set_function("hero_arm", &device_debug::hero_arm);
 	device_debug_type.set_function("hero_resume", &device_debug::hero_resume);
 	device_debug_type.set_function("hero_armed_id", &device_debug::hero_armed_id);
+	device_debug_type.set_function("hero_clear_frames", &device_debug::hero_clear_frames);
+	device_debug_type.set_function("hero_guard", [] (device_debug &dev, sol::table bounds)
+	{
+		std::array<std::pair<u16, u16>, 8> ranges{};
+		unsigned const n = bounds.size();
+		if (n % 2 || n > 2 * ranges.size())
+			return false;
+		for (unsigned i = 0; i < n; i += 2)
+		{
+			auto lo = bounds.get<sol::optional<u16>>(i + 1), hi = bounds.get<sol::optional<u16>>(i + 2);
+			if (!lo || !hi || *lo > *hi)
+				return false;
+			ranges[i / 2] = { *lo, *hi };
+		}
+		dev.hero_guard(ranges, n / 2);
+		return true;
+	});
+	device_debug_type.set_function("hero_frames", [this] (device_debug &dev)
+	{
+		auto &s = dev.hero_frames();
+		auto result = sol().create_table_with("dropped", s.dropped, "clears", s.clears, "guarded", s.guarded,
+			"count", s.collisions, "commits", dev.hero_commits(), "hooks", s.hooks, "reads", s.reads,
+			"calls", s.calls, "pushes", s.pushes, "interrupts", s.interrupts, "returns", s.returns, "rtis", s.rtis);
+		auto row = [this] (device_debug::hero_frame const &f)
+		{
+			std::string_view const kind(f.kind);
+			auto r = sol().create_table_with("kind", f.kind, "sp", f.sp, "sequence", f.sequence, "accepted", f.accepted);
+			if (f.pc) r["pc"] = *f.pc;
+			if (kind == "INS" || kind == "PULA" || kind == "PULB" || kind == "LDS" || kind == "TXS")
+				return r;
+			auto bytes = sol().create_table();
+			unsigned const n = (kind == "call" || kind == "RTS") ? 2 : 7;
+			for (unsigned i = 0; i < n; ++i)
+				bytes[i + 1] = f.bytes[7 - n + i];
+			r["bytes"] = bytes;
+			return r;
+		};
+		for (unsigned i = 0; i < s.size; ++i)
+			result[i + 1] = row(s.at(i));
+		if (s.last_return.kind) result["lastReturn"] = row(s.last_return);
+		if (s.last_move.kind) result["lastMove"] = row(s.last_move);
+		if (s.collisions)
+		{
+			auto first = row(s.first);
+			first["address"] = s.address;
+			first["timeUs"] = s.time_us;
+			result["first"] = first;
+		}
+		return result;
+	});
 	device_debug_type.set_function("hero_hits",
 			[this] (device_debug &dev)
 			{

@@ -371,18 +371,21 @@ OP_HANDLER( tsx )
 OP_HANDLER( ins )
 {
 	++S;
+	HERO_STACK("INS");
 }
 
 /* $32 PULA inherent ----- */
 OP_HANDLER( pula )
 {
 	PULLBYTE(m_d.b.h);
+	HERO_STACK("PULA");
 }
 
 /* $33 PULB inherent ----- */
 OP_HANDLER( pulb )
 {
 	PULLBYTE(m_d.b.l);
+	HERO_STACK("PULB");
 }
 
 /* $34 DES inherent ----- */
@@ -395,6 +398,7 @@ OP_HANDLER( des )
 OP_HANDLER( txs )
 {
 	S = ( X - 1 );
+	HERO_STACK("TXS");
 }
 
 /* $36 PSHA inherent ----- */
@@ -419,6 +423,7 @@ OP_HANDLER( pulx )
 OP_HANDLER( rts )
 {
 	PULLWORD(pPC);
+	HERO_STACK("RTS");
 }
 
 /* $3a ABX inherent ----- */
@@ -435,6 +440,7 @@ OP_HANDLER( rti )
 	PULLBYTE(A);
 	PULLWORD(pX);
 	PULLWORD(pPC);
+	HERO_STACK("RTI");
 
 	check_irq_lines();
 }
@@ -467,6 +473,7 @@ OP_HANDLER( wai )
 	PUSHBYTE(A);
 	PUSHBYTE(B);
 	PUSHBYTE(CC);
+	HERO_STACK("WAI");
 
 	check_irq_lines();
 	if (m_wai_state & M6800_WAI)
@@ -481,6 +488,7 @@ OP_HANDLER( swi )
 	PUSHBYTE(A);
 	PUSHBYTE(B);
 	PUSHBYTE(CC);
+	HERO_STACK("SWI");
 
 	SEI;
 	PCD = RM16(0xfffa);
@@ -1121,6 +1129,7 @@ OP_HANDLER( bsr )
 	u8 t;
 	IMMBYTE(t);
 	PUSHWORD(pPC);
+	HERO_STACK("call");
 	PC += SIGNED(t);
 }
 
@@ -1130,6 +1139,7 @@ OP_HANDLER( lds_im )
 	IMMWORD(m_s);
 	CLR_NZV;
 	SET_NZ16(S);
+	HERO_STACK("LDS");
 }
 
 /* $8f STS immediate -**0- */
@@ -1288,6 +1298,7 @@ OP_HANDLER( jsr_di )
 {
 	DIRECT;
 	PUSHWORD(pPC);
+	HERO_STACK("call");
 	PC = EA;
 }
 
@@ -1297,6 +1308,7 @@ OP_HANDLER( lds_di )
 	DIRWORD(m_s);
 	CLR_NZV;
 	SET_NZ16(S);
+	HERO_STACK("LDS");
 }
 
 /* $9f STS direct -**0- */
@@ -1463,6 +1475,7 @@ OP_HANDLER( jsr_ix )
 {
 	INDEXED;
 	PUSHWORD(pPC);
+	HERO_STACK("call");
 	PC = EA;
 }
 
@@ -1472,6 +1485,7 @@ OP_HANDLER( lds_ix )
 	IDXWORD(m_s);
 	CLR_NZV;
 	SET_NZ16(S);
+	HERO_STACK("LDS");
 }
 
 /* $af STS indexed -**0- */
@@ -1640,6 +1654,7 @@ OP_HANDLER( jsr_ex )
 {
 	EXTENDED;
 	PUSHWORD(pPC);
+	HERO_STACK("call");
 	PC = EA;
 }
 
@@ -1649,6 +1664,7 @@ OP_HANDLER( lds_ex )
 	EXTWORD(m_s);
 	CLR_NZV;
 	SET_NZ16(S);
+	HERO_STACK("LDS");
 }
 
 /* $bf STS extended -**0- */

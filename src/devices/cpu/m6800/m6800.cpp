@@ -248,6 +248,8 @@ const u8 m6800_cpu_device::flags8d[256]= /* decrement */
 #define NXORC  ((CC&0x08)^((CC&0x01)<<3))
 
 /* include the opcode functions */
+// Observe the same registers as PUSH/PULL, before any vector or call changes PC.
+#define HERO_STACK(kind) do { if (debug()) debug()->hero_stack(kind, S, PC, X, A, B, CC); } while (0)
 #include "6800ops.hxx"
 
 // to prevent the possibility of MAME locking up, don't use 0 cycles here
@@ -461,6 +463,7 @@ void m6800_cpu_device::enter_interrupt(const char *message, u16 irq_vector)
 
 	if (m_wai_state & M6800_WAI)
 	{
+		HERO_STACK("accepted");
 		cycles_to_eat = 4;
 		m_wai_state &= ~M6800_WAI;
 	}
@@ -471,6 +474,7 @@ void m6800_cpu_device::enter_interrupt(const char *message, u16 irq_vector)
 		PUSHBYTE(A);
 		PUSHBYTE(B);
 		PUSHBYTE(CC);
+		HERO_STACK("interrupt");
 		cycles_to_eat = 12;
 	}
 	SEI;

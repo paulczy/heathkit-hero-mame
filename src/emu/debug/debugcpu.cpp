@@ -522,6 +522,9 @@ device_debug::device_debug(device_t &device)
 	std::string_view const system(device.machine().system().name);
 	m_hero_cpu = (system == "hero1" || system == "herojr") && std::string_view(device.tag()) == ":maincpu";
 
+	if (m_hero_cpu)
+		device.machine().save().register_postload(save_prepost_delegate(FUNC(device_debug::hero_clear_frames), this));
+
 	// find out which interfaces we have to work with
 	device.interface(m_exec);
 	device.interface(m_memory);
@@ -897,6 +900,118 @@ void device_debug::hero_dispatch(offs_t pc, bool hooked)
 	++m_hero_serial;
 	if (m_hero_armed)
 		m_hero_step.pc = m_hero.pc;
+}
+
+void device_debug::hero_clear_frames()
+{
+	auto &s = m_hero.stack;
+	s.size = s.head = 0;
+	s.dropped = 0;
+	++s.clears;
+}
+
+device_debug::hero_stack_state &device_debug::hero_frames()
+{
+	auto &s = m_hero.stack;
+	// The reset line suspends execution during sleep. device_reset runs on release.
+	if (m_hero_cpu && m_exec->suspended(SUSPEND_REASON_RESET) && s.size)
+		hero_clear_frames();
+	++s.reads;
+	return s;
+}
+
+void device_debug::hero_guard(std::array<std::pair<u16, u16>, 8> const &ranges, unsigned count)
+{
+	auto &s = m_hero.stack;
+	auto &machine = m_device.machine();
+	s.mirrors = std::string_view(machine.system().name) == "herojr" && machine.output().get_value("herojr_ram_top") != 0x3fff;
+	s.ranges = ranges;
+	s.guarded = count;
+	s.collisions = 0;
+}
+
+void device_debug::hero_stack(char const *kind, u16 sp, u16 pc, u16 x, u8 a, u8 b, u8 cc)
+{
+	if (!m_hero_cpu)
+		return;
+	auto &s = m_hero.stack;
+	++s.hooks;
+	std::string_view const op(kind);
+	if (op == "accepted")
+	{
+		++s.interrupts;
+		++s.sequence;
+		if (s.size && s.at(s.size - 1).sp == sp && std::string_view(s.at(s.size - 1).kind) == "WAI")
+			s.at(s.size - 1).accepted = s.sequence;
+		return;
+	}
+	auto &machine = m_device.machine();
+	hero_frame f{ kind, {}, sp, { cc, b, a, u8(x >> 8), u8(x), u8(pc >> 8), u8(pc) }, ++s.sequence, 0 };
+	if (!m_hero.interrupt && m_exec->executing() && !machine.side_effects_disabled() &&
+		!machine.debugger().cpu().within_instruction_hook() && m_hero.cycles == m_exec->total_cycles())
+		f.pc = m_hero.pc;
+
+	if (op == "LDS" || op == "TXS")
+		hero_clear_frames();
+	else if (op == "call" || op == "interrupt" || op == "WAI" || op == "SWI")
+	{
+		++s.pushes;
+		s.calls += op == "call";
+		if (op == "interrupt")
+		{
+			++s.interrupts;
+			f.accepted = ++s.sequence;
+		}
+		unsigned const top = sp + (op == "call" ? 2 : 7);
+		// First hit in bus order. Count each protected byte once, even with overlapping ranges.
+		for (unsigned i = top; s.guarded && i > sp; --i)
+		{
+			u16 const addr = u16(i);
+			for (unsigned j = 0; j < s.guarded; ++j)
+			{
+				auto const [lo, hi] = s.ranges[j];
+				unsigned const alias = lo + ((addr - lo) & 0x7ff);
+				if ((lo <= addr && addr <= hi) || (s.mirrors && addr < 0x2000 && alias < 0x2000 && alias <= hi))
+				{
+					if (!s.collisions++)
+					{
+						s.first = f;
+						s.address = addr;
+						s.time_us = machine.time().as_ticks(1000000);
+					}
+					break;
+				}
+			}
+		}
+		if (top > 0xffff || (s.size && s.at(s.size - 1).sp < top))
+			hero_clear_frames();
+		if (top > 0xffff)
+			return;
+		if (s.size == s.frames.size())
+		{
+			++s.dropped;
+			s.head = (s.head + 1) % s.frames.size();
+			--s.size;
+		}
+		s.at(s.size++) = f;
+		return;
+	}
+	else
+	{
+		if (sp < (op == "RTI" ? 7 : op == "RTS" ? 2 : 1))
+			hero_clear_frames();
+		while (s.size && s.at(s.size - 1).sp < sp)
+			--s.size;
+		if (op == "RTI" || op == "RTS")
+		{
+			++s.returns;
+			s.rtis += op == "RTI";
+			s.last_return = f;
+			return;
+		}
+	}
+	if (m_hero_armed)
+		s.last_move = f;
 }
 
 void device_debug::hero_interrupt()

@@ -87,6 +87,34 @@ public:
 	void hero_interrupt_end() { m_hero.interrupt = false; }
 	void hero_reset() { m_hero = {}; }
 
+	struct hero_frame
+	{
+		char const *kind;
+		std::optional<offs_t> pc;
+		u16 sp;
+		std::array<u8, 7> bytes; // ascending addresses, last two for a call
+		u64 sequence, accepted;
+	};
+	struct hero_stack_state
+	{
+		std::array<hero_frame, 32> frames{};
+		unsigned head = 0, size = 0;
+		u64 dropped = 0, clears = 0, reads = 0, hooks = 0, sequence = 0;
+		u64 calls = 0, pushes = 0, interrupts = 0, returns = 0, rtis = 0;
+		hero_frame last_return{}, last_move{}, first{};
+		std::array<std::pair<u16, u16>, 8> ranges{};
+		unsigned guarded = 0;
+		bool mirrors = false;
+		u16 address = 0;
+		u64 collisions = 0, time_us = 0;
+		hero_frame &at(unsigned i) { return frames[(head + i) % frames.size()]; }
+	};
+	void hero_stack(char const *kind, u16 sp, u16 pc, u16 x, u8 a, u8 b, u8 cc);
+	void hero_clear_frames();
+	void hero_guard(std::array<std::pair<u16, u16>, 8> const &ranges, unsigned count);
+	hero_stack_state &hero_frames();
+	u64 hero_commits() const { return m_hero_serial; }
+
 	struct hero_hit
 	{
 		int index;
@@ -245,6 +273,7 @@ private:
 		u64 cycles = ~u64(0);
 		bool interrupt = false;
 		hero_latch latch{};
+		hero_stack_state stack{};
 	} m_hero;
 	void hero_boundary(offs_t pc, bool waiting);
 
