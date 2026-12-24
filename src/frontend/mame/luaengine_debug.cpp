@@ -514,7 +514,9 @@ void lua_engine::initialize_debug(sol::table &emu)
 				result["boundary"] = step.boundary;
 				result["waiting"] = step.waiting;
 				result["interrupt"] = step.interrupt;
-				if (step.serial != step.before)
+				if (step.outcome)
+					result["outcome"] = step.outcome;
+				else if (step.serial != step.before)
 				{
 					result["pc"] = step.pc;
 					result["opcode"] = step.opcode;

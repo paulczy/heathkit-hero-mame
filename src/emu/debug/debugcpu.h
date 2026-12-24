@@ -76,8 +76,12 @@ public:
 		char const *site = nullptr;
 		std::optional<bool> taken;
 		bool interrupt = false, waiting = false, ready = false;
+		bool over = false, out = false;
+		s64 depth = 0;
+		std::optional<u16> frame;
+		char const *outcome = nullptr;
 	};
-	bool hero_arm(u64 id);
+	bool hero_arm(u64 id, std::string_view mode);
 	u64 hero_armed_id() const { return m_hero_armed ? m_hero_step.id : 0; }
 	void hero_resume(offs_t pc);
 	void hero_branch(bool taken) { if (m_hero_armed) m_hero_step.taken = taken; }
@@ -85,7 +89,7 @@ public:
 	void hero_opcode(u8 opcode) { if (m_hero_armed) m_hero_step.opcode = opcode; }
 	void hero_interrupt();
 	void hero_interrupt_end() { m_hero.interrupt = false; }
-	void hero_reset() { m_hero = {}; }
+	void hero_reset() { m_hero = {}; if (m_hero_armed) m_hero_step.outcome = "reset"; }
 
 	struct hero_frame
 	{

@@ -85,7 +85,7 @@ local receive_buffers = {}
 local stops = { execution = {}, read = {}, write = {} }
 local by_index = { execution = {}, read = {}, write = {} }
 local socket_id, stop_revision, step_id = 0, 0, 0
-local temp_step_breakpoints = {}
+local step_edit
 local last_stop_pc = nil
 local last_io_state_encoded = nil
 local last_io_broadcast_time = 0
@@ -1025,7 +1025,7 @@ local function get_capabilities()
     systemDescription = system_description(),
     sessionToken = os.getenv("HEATHKIT_HERO_SESSION_TOKEN"),
     engineBuild = emu.hero_engine_build and emu.hero_engine_build(),
-    pluginBuild = "hero-bridge-evidence2-r1",
+    pluginBuild = "hero-bridge-step4",
     stopSequence = stop_sequence,
     inspectMaxBytes = inspect_limit,
     protocolVersion = 1,
@@ -1074,6 +1074,11 @@ local function check_junior_write(p, token)
   return string.format("Cannot write HERO Jr $%04X-$%04X. %s", a, last, hint)
 end
 
+local function edited_stack(reason)
+  cpu_debug():hero_clear_frames()
+  if pending_step_reason == "step" then step_edit = reason end
+end
+
 -- Include locals and gaps up to the oldest known saved byte. Compare
 -- the actual bus addresses and, on a stock Junior, every physical alias.
 local function invalidate_stack_write(addr, bytes)
@@ -1082,13 +1087,13 @@ local function invalidate_stack_write(addr, bytes)
   local s = d:hero_frames()
   if not s[1] and not s.droppedTop then return end
   local low, high = get_register("sp") + 1, s.droppedTop or (s[1].sp + #s[1].bytes)
-  if low > high then d:hero_clear_frames(); return end -- S wrapped past the known span
+  if low > high then edited_stack("stack edit"); return end -- S wrapped past the known span
   local mirrored = system_name() == "herojr" and junior_facts() == 0x7ff
   for i in ipairs(bytes) do
     local a = (addr + i - 1) & 0xffff
     local alias = low + ((a - low) & 0x7ff)
     if (a >= low and a <= high) or (mirrored and a < 0x2000 and alias < 0x2000 and alias <= high) then
-      d:hero_clear_frames()
+      edited_stack("stack edit")
       return
     end
   end
@@ -1259,24 +1264,6 @@ end
 
 local function reset_vector()
   return ((inspect_u8(0xfffe) << 8) | inspect_u8(0xffff)) & 0xffff
-end
-
-local function inspect_u16(addr)
-  return ((inspect_u8(addr) << 8) | inspect_u8(addr + 1)) & 0xffff
-end
-
-local function stack_return_address()
-  local sp = get_register("sp") & 0xffff
-  return inspect_u16(sp + 1)
-end
-
--- Until call-depth tracking is available, calls still use a return point.
-local function step_over_target()
-  local pc = get_register("pc") & 0xffff
-  local opcode = inspect_u8(pc)
-  if opcode == 0x8d or opcode == 0xad or opcode == 0xbd then
-    return (pc + (opcode == 0xbd and 3 or 2)) & 0xffff
-  end
 end
 
 local function write_keypad_column(column)
@@ -1729,7 +1716,7 @@ local function broadcast_stop(payload)
 end
 
 local function set_registers(params)
-  if cpu_debug_available() then cpu_debug():hero_clear_frames() end
+  if cpu_debug_available() then edited_stack("register edit") end
   for name, _ in pairs(register_names) do
     if type(params[name]) == "number" then
       set_register(name, params[name])
@@ -1892,12 +1879,8 @@ end
 
 local function cancel_step()
   local main = cpu()
-  if main and main.debug then main.debug:hero_arm(0) end
-  pending_step_reason, timer_start_pc, timer_seen_run = nil, nil, false
-  for index, owner in pairs(temp_step_breakpoints) do
-    release_stop(by_index.execution[index], owner)
-  end
-  temp_step_breakpoints = {}
+  if main and main.debug then main.debug:hero_arm(0, "") end
+  pending_step_reason, step_edit, timer_start_pc, timer_seen_run = nil, nil, nil, false
 end
 
 -- The pump runs outside CPU memory accesses. Native clear detaches the tap
@@ -1921,16 +1904,10 @@ local function resume()
   cpu_debug():go()
 end
 
-local function start_step(target)
+local function start_step(mode)
   cancel_step()
   step_id = step_id + 1
-  if target then
-    local owner = { socket = socket_id, type = "temporary", id = tostring(step_id) }
-    local point = acquire_stop("execution", target, owner)
-    temp_step_breakpoints[point.index] = owner
-  else
-    assert(cpu_debug():hero_arm(step_id), "HERO dispatch step requires a stopped CPU")
-  end
+  assert(cpu_debug():hero_arm(step_id, mode), "HERO dispatch step requires a stopped CPU")
   pending_step_reason = "step"
   resume()
   return { operation = step_id }
@@ -2325,7 +2302,7 @@ local function initialize_herojr_warm_context(params)
   -- AF clear and AIE off, the awake ROM never consumes the alarm (spec
   -- §2.8), and in 12-hour mode the hour register never reads $00 (1-12
   -- with PM bit), so a $00 hr-alarm can never spuriously match and set AF.
-  cpu_debug():hero_clear_frames() -- Warm setup replaces retained RAM as well as the RTC.
+  edited_stack("warm setup") -- Warm setup replaces retained RAM as well as the RTC.
   write_rtc_register(0x00, (t.second or 0) % 60)
   write_rtc_register(0x01, 0x00)
   write_rtc_register(0x02, (t.minute or 0) % 60)
@@ -2504,31 +2481,21 @@ end
 local function report_halt(wp, execution, pause)
   local pc = get_register("pc")
   local causes = {}
-  if not pause then causes[1] = watch_cause(wp, pc) end
-  local temp = execution and temp_step_breakpoints[execution.index]
-  if execution and (not temp or execution.count > 1) then
+  if not pause and not step_edit then causes[1] = watch_cause(wp, pc) end
+  if execution then
     causes[#causes + 1] = { reason = "breakpoint", addr = execution.addr,
       breakpoint = execution.index, owners = describe_point(execution).owners }
   end
   if pause then causes[#causes + 1] = { reason = "pause", addr = pc } end
   local dispatch
-  if pending_step_reason == "step" and not next(temp_step_breakpoints) then
+  if pending_step_reason == "step" then
     dispatch = cpu_debug():hero_step_result()
     if dispatch and dispatch.id ~= step_id then dispatch = nil end
   end
   local timed = pending_step_reason == "runFor" and (timer_seen_run or pc ~= timer_start_pc)
-  if pending_step_reason and (#causes > 0 or temp or dispatch or timed) then
-    local step = { reason = pending_step_reason, addr = pc, dispatch = dispatch }
-    if temp then
-      step.breakpoint, step.owners = execution.index, { temp }
-    elseif next(temp_step_breakpoints) then
-      step.targets = {}
-      for index, owner in pairs(temp_step_breakpoints) do
-        step.targets[#step.targets + 1] = { breakpoint = index, addr = by_index.execution[index].addr, owners = { owner } }
-      end
-      table.sort(step.targets, function(a, b) return a.breakpoint < b.breakpoint end)
-    end
-    causes[#causes + 1] = step
+  if pending_step_reason and (#causes > 0 or dispatch or timed or step_edit) then
+    causes[#causes + 1] = { reason = pending_step_reason, addr = pc, dispatch = dispatch,
+      operation = pending_step_reason == "step" and step_id or nil, ended = step_edit }
   end
   if #causes == 0 then return end
   table.sort(causes, function(a, b) return stop_priority[a.reason] < stop_priority[b.reason] end)
@@ -2633,15 +2600,15 @@ local handlers = {
   end,
   step_in = function()
     focus_maincpu_debugger()
-    return start_step()
+    return start_step("into")
   end,
   step_over = function()
     focus_maincpu_debugger()
-    return start_step(step_over_target())
+    return start_step("over")
   end,
   step_out = function()
     focus_maincpu_debugger()
-    return start_step(stack_return_address())
+    return start_step("out")
   end,
   -- Resume for an exact emulated duration, then stop with a `stopped`
   -- event (reason "runFor"). The MAME debugger's gtime command provides
@@ -2762,7 +2729,12 @@ local function handle_request(client, line)
     return send_response(client, { id = request.id, ok = false, error = "Stale HERO stop",
       stopSequence = stop_sequence, stopped = stopped, stop = stopped and last_stop or nil })
   end
+  if pending_step_reason == "step" and (request.cmd == "continue" or request.cmd == "run_for_ms"
+      or request.cmd == "step_in" or request.cmd == "step_over" or request.cmd == "step_out") then
+    return send_response(client, { id = request.id, ok = false, error = "Pause the active step before resuming." })
+  end
   local success, result = xpcall(function() return handler(params) end, debug.traceback)
+  if step_edit then report_halt(nil, nil, false) end
   trace("handler exit #" .. tostring(request.id) .. " " .. tostring(request.cmd)
     .. " success=" .. tostring(success) .. " deferred=" .. tostring(result == DEFER_RESPONSE)
     .. " emulated=" .. tostring(emulated_time_seconds()))

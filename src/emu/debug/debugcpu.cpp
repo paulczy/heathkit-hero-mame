@@ -862,7 +862,7 @@ void device_debug::privilege_hook()
 //  HERO dispatch observation (debug-only)
 //-------------------------------------------------
 
-bool device_debug::hero_arm(u64 id)
+bool device_debug::hero_arm(u64 id, std::string_view mode)
 {
 	if (!m_hero_cpu)
 		return false;
@@ -875,6 +875,19 @@ bool device_debug::hero_arm(u64 id)
 	{
 		m_hero_step = {};
 		m_hero_step.id = id;
+		m_hero_step.over = mode == "over";
+		m_hero_step.out = mode == "out";
+		auto &s = m_hero.stack;
+		// A retained frame gives a bound for local pulls. Never guess one from S.
+		if (m_hero_step.out)
+		{
+			unsigned n = s.size;
+			// Before acceptance WAI belongs to the waiting routine. Its RTI resumes that routine.
+			if (n && std::string_view(s.at(n - 1).kind) == "WAI" && !s.at(n - 1).accepted)
+				--n;
+			if (n)
+				m_hero_step.frame = s.at(n - 1).sp;
+		}
 		m_hero_step.before = m_hero_serial;
 		m_hero_step.site = !cpu.within_instruction_hook() ? "timeslice" : m_was_waiting ? "wait" : "hook";
 		compute_debug_flags();
@@ -937,6 +950,28 @@ void device_debug::hero_stack(char const *kind, u16 sp, u16 pc, u16 x, u8 a, u8 
 	auto &s = m_hero.stack;
 	++s.hooks;
 	std::string_view const op(kind);
+	// Follow actual pushes and returns, independent of frame eviction or a list clear.
+	// WAI saves bytes early. Only its acceptance adds interrupt depth.
+	if (m_hero_armed)
+	{
+		auto &step = m_hero_step;
+		if (step.over && !step.frame && op == "call")
+			step.frame = sp;
+		if (step.out || step.frame)
+		{
+			if (op == "call" || op == "SWI" || op == "interrupt" || op == "accepted")
+				++step.depth;
+			else
+			{
+				bool const returning = op == "RTS" || op == "RTI";
+				if (returning)
+					--step.depth;
+				if (step.frame && op != "WAI" && (!returning || step.depth > (step.out ? -1 : 0))
+						&& (sp > *step.frame || (!sp && (op == "INS" || op == "PULA" || op == "PULB"))))
+					step.outcome = "frame lost";
+			}
+		}
+	}
 	if (op == "accepted")
 	{
 		++s.interrupts;
@@ -1072,8 +1107,21 @@ bool device_debug::hero_watch(address_space &space, int index, offs_t address, u
 
 void device_debug::hero_boundary(offs_t pc, bool waiting)
 {
-	if (!m_hero_armed || (m_hero_serial == m_hero_step.before && !m_hero_step.interrupt && !waiting))
+	if (!m_hero_armed)
 		return;
+	auto &step = m_hero_step;
+	if (!step.outcome)
+	{
+		if (step.out || step.frame)
+		{
+			// An interrupt between return and prefetch delays completion through its RTI.
+			if (waiting || step.depth != (step.out ? -1 : 0))
+				return;
+			step.outcome = step.out ? "out" : "over";
+		}
+		else if (m_hero_serial == step.before && !step.interrupt && !waiting)
+			return;
+	}
 	m_hero_step.serial = m_hero_serial;
 	m_hero_step.boundary = pc;
 	m_hero_step.waiting = waiting;
