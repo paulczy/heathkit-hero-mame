@@ -1041,7 +1041,7 @@ local function get_capabilities()
     systemDescription = system_description(),
     sessionToken = os.getenv("HEATHKIT_HERO_SESSION_TOKEN"),
     engineBuild = emu.hero_engine_build and emu.hero_engine_build(),
-    pluginBuild = "hero-bridge-idle1-r1",
+    pluginBuild = "hero-bridge-range1",
     stopSequence = stop_sequence,
     inspectMaxBytes = inspect_limit,
     protocolVersion = 1,
@@ -1156,7 +1156,8 @@ local function readable_windows(add)
     if top == 0x3fff then add(0, top) end
     image(":cartslot", 0x6000, 0x2000)
     add(0x8000, 0xd7ff)
-    add(0xd810, 0xd823)
+    add(0xd811, 0xd811) -- RTC data only. The index is write-only on the bus.
+    add(0xd820, 0xd823)
     add(0xd840, 0xd843)
     -- U216 CS0=A7, no concurrent RTC/PIA select (A4..6 clear).
     for base = 0xd880, 0xdf80, 0x100 do add(base, base + 15) end
@@ -1544,6 +1545,7 @@ local function get_io_state()
       rtc = {
         startAddress = 0xd81e,
         endAddress = 0xd81f,
+        index = output_value("herojr_rtc_index"),
         sqw = herojr_rtc_sqw,
         sqwStatus = (herojr_d822 >> 7) & 0x01
       },

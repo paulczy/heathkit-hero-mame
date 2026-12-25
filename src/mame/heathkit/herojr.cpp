@@ -165,6 +165,7 @@ public:
 		m_wheel_feedback(*this, "herojr_wheel_feedback"),
 		m_drive_activity(*this, "herojr_drive_activity"),
 		m_rtc_sqw(*this, "herojr_rtc_sqw"),
+		m_rtc_index(*this, "herojr_rtc_index"),
 		m_power_led(*this, "herojr_power_led"),
 		m_power_on_time_us(*this, "herojr_power_on_time_us"),
 		m_power_off_time_us(*this, "herojr_power_off_time_us"),
@@ -237,7 +238,9 @@ private:
 
 	DECLARE_DEVICE_IMAGE_LOAD_MEMBER(cart_load);
 	void mem_map(address_map &map) ATTR_COLD;
-	u8 rtc_r(offs_t offset);
+	u8 io_r(offs_t offset);
+	void io_w(offs_t offset, u8 data);
+	u8 rtc_r();
 	u8 u214_port_a_r();
 	using source = device_debug::hero_source;
 	enum line : unsigned { request, ready, request_flag, strobe, init, echo, echo_flag, pulse, wheel_flag,
@@ -363,6 +366,7 @@ private:
 	output_finder<> m_wheel_feedback;
 	output_finder<> m_drive_activity;
 	output_finder<> m_rtc_sqw;
+	output_finder<> m_rtc_index;
 	// Modeled Vcc / green POWER LED (G2J-08). The green LED is the +5 Vcc
 	// power indicator, not a port-driven output (JR-OG startup step 3 "The
 	// green POWER LED will light"; JR-OG troubleshooting "green LED blinks
@@ -429,7 +433,7 @@ private:
 	u8 m_rtc_sqw_level = 0;
 	// U214 IRQA1: the 6821-latched CA1 flag ($D822 bit 7). Set on the CA1
 	// active transition (SQW through the U211D inverter, spec §1.4),
-	// cleared ONLY by a $D820 Peripheral Register A read (spec §2.3).
+	// cleared only by reading U214 peripheral A at any alias (spec §2.3).
 	u8 m_u214_ca1_flag = 0;
 	// U214 CA2 (pin 39) modeled level: CRA bit 5 = 1, bit 4 = 1 puts CA2 in
 	// set/reset output mode with bit 3 as the level (6821 datasheet). The
@@ -478,7 +482,7 @@ private:
 	u32 m_phoneme_clip_count = 0;
 	// U214 IRQB1: the 6821-latched CB1 flag ($D823 bit 7) — one wheel-
 	// encoder pulse (A3 sensor → 74C221 one-shot → CB1, adc-encoder spec
-	// §4.1/§5.1). Set by the pulse generator, cleared ONLY by a $D821
+	// §4.1/§5.1). Set by the pulse generator, cleared only by a U214
 	// Peripheral Register B read (the ROM's own $D19E odometer service),
 	// contributing flag ∧ CRB.0 to the CPU IRQ line — the CA1 model
 	// (d2b1e46329f) applied to the wheel channel (spec §7.1).
@@ -550,6 +554,7 @@ INPUT_CHANGED_MEMBER(herojr_state::key_changed)
 
 void herojr_state::restore_observers()
 {
+	m_rtc_index = m_rtc->get_address();
 	m_key_pins = keypad_matrix_r();
 	m_u214_cra_output = u214_control_a_r();
 	m_u215_crb_output = u215_sonar_echo_r();
@@ -606,6 +611,7 @@ void herojr_state::machine_start()
 	m_wheel_feedback.resolve();
 	m_drive_activity.resolve();
 	m_rtc_sqw.resolve();
+	m_rtc_index.resolve();
 	m_power_led.resolve();
 	m_power_on_time_us.resolve();
 	m_power_off_time_us.resolve();
@@ -941,6 +947,7 @@ void herojr_state::machine_reset()
 	m_acia_irq_state = 0;
 	m_rs232_status = 0;
 	m_rs232_data = 0;
+	m_rtc_index = m_rtc->get_address();
 	m_rtc_sqw = m_rtc_sqw_level;
 	m_rs232_status_output = 0;
 	m_rs232_data_output = 0;
@@ -1016,29 +1023,12 @@ void herojr_state::mem_map(address_map &map)
 	// unmapped, see hardware-notes.md).
 	map(0x6000, 0x7fff).r(m_cart, FUNC(generic_slot_device::read_rom)); // U206 optional cartridge/ROM adapter window
 
-	// HERO Jr Technical Manual address decoder table:
-	// $D810-$D81F selects U213 real-time clock.
-	// $D820-$D83F selects U214, $D840-$D85F selects U215.
-	// $D880-$DFFF selects optional RS-232 adapter U216 (the manual's
-	// coarse table; the chip's own qualification is CS0 = A7 with
-	// RS = A0 — see rs232_r).
-	// The byte handlers below follow the manual's port labels directly:
-	// $D840 carries SC-01 phoneme/pitch data and the data LEDs, $D841 carries
-	// speech/sense control plus the serial ADC return bit, $D842 CA2/CA1
-	// carries speech strobe/request, $D843 carries the U215 CB1 sonar echo
-	// status, and the HERO Jr ROM treats $D880/$D881 as serial status/control
-	// and data ($03 master reset + $09 = /16, 7E1, no IRQs — the only
-	// control bytes the shipped firmware ever writes, ROM $FBCF/$FBD4/$FC33).
-	map(0xd810, 0xd81f).rw(FUNC(herojr_state::rtc_r), FUNC(herojr_state::rtc_w));
-	map(0xd820, 0xd820).rw(FUNC(herojr_state::u214_port_a_r), FUNC(herojr_state::u214_port_a_w));
-	map(0xd821, 0xd821).rw(FUNC(herojr_state::u214_port_b_r), FUNC(herojr_state::u214_port_b_w));
-	map(0xd822, 0xd822).rw(FUNC(herojr_state::u214_control_a_r), FUNC(herojr_state::u214_control_a_w));
-	map(0xd823, 0xd823).rw(FUNC(herojr_state::u214_control_b_r), FUNC(herojr_state::u214_control_b_w));
-	map(0xd840, 0xd840).rw(FUNC(herojr_state::u215_speech_data_r), FUNC(herojr_state::u215_speech_data_w));
-	map(0xd841, 0xd841).rw(FUNC(herojr_state::u215_speech_power_r), FUNC(herojr_state::u215_speech_power_w));
-	map(0xd842, 0xd842).rw(FUNC(herojr_state::u215_speech_control_r), FUNC(herojr_state::u215_speech_control_w));
-	map(0xd843, 0xd843).rw(FUNC(herojr_state::u215_sonar_echo_r), FUNC(herojr_state::u215_sonar_echo_w));
-	// JR-TM p. 26 does not document $D860-$D87F. This model leaves it unassigned.
+	// 595-3271 sheet 3: U202-19 drives both PIAs' CS2* (23). With RST high
+	// on CS0 (22), CS1 (24) selects U214 on A5 and U215 on A6 independently.
+	// A0/A1 go to RS1/RS0 (35/36). A2/A3 are unused. U222-10 enables U213
+	// at CS* (13). U211/U212 gate AS (14) and DS (17) with U202-19 and A4.
+	// No device answers at $D800-$D80F. U216 needs A7 high on CS0 (8).
+	map(0xd810, 0xd87f).rw(FUNC(herojr_state::io_r), FUNC(herojr_state::io_w));
 	map(0xd880, 0xdfff).rw(FUNC(herojr_state::rs232_r), FUNC(herojr_state::rs232_w));
 
 	map(0x8000, 0xd7ff).rom().region("maincpu", 0);
@@ -1081,24 +1071,88 @@ INPUT_CHANGED_MEMBER(herojr_state::sensor_changed)
 	}
 }
 
-u8 herojr_state::rtc_r(offs_t offset)
+u8 herojr_state::io_r(offs_t offset)
 {
-	if (BIT(offset, 0))
+	const offs_t addr = offset + 0x10;
+	u8 data = 0;
+	bool driven = false, conflict = false;
+	auto drive = [&](u8 value)
 	{
-		const u8 address = m_rtc->get_address();
-		const u8 data = m_rtc->data_r();
-		// Erased-NVRAM guard for the ROM's VRT cold/warm decision only.
-		// Register A reads pass through honestly — machine_reset's direct
-		// writes keep it valid, and the device models the real update
-		// cycle, so UIP (bit 7) asserts for 244+1984 us before each 1 Hz
-		// update exactly as the firmware's documented wait expects (G1J-09;
-		// the old unconditional UIP mask is gone).
-		if (address == 0x0d && data == 0xff)
-			return 0x00;
-		return data;
-	}
+		if (driven && data != value)
+			conflict = true;
+		data = value;
+		driven = true;
+	};
 
-	return m_rtc->get_address();
+	// Even RTC addresses only strobe AS on writes. Every active reader
+	// must still see the cycle, including flag clears on a contested bus.
+	if (BIT(addr, 4) && BIT(addr, 0))
+		drive(rtc_r());
+	if (BIT(addr, 6))
+	{
+		switch (addr & 3)
+		{
+		case 0: drive(u215_speech_data_r()); break;
+		case 1: drive(u215_speech_power_r()); break;
+		case 2: drive(u215_speech_control_r()); break;
+		case 3: drive(u215_sonar_echo_r()); break;
+		}
+	}
+	if (BIT(addr, 5))
+	{
+		switch (addr & 3)
+		{
+		case 0: drive(u214_port_a_r()); break;
+		case 1: drive(u214_port_b_r()); break;
+		case 2: drive(u214_control_a_r()); break;
+		case 3: drive(u214_control_b_r()); break;
+		}
+	}
+	// Use the unmapped bus value for undriven or disputed reads. Real levels are unknown.
+	return conflict ? 0x00 : data;
+}
+
+void herojr_state::io_w(offs_t offset, u8 data)
+{
+	const offs_t addr = offset + 0x10;
+	if (BIT(addr, 4))
+		rtc_w(addr, data);
+	if (BIT(addr, 6))
+	{
+		switch (addr & 3)
+		{
+		case 0: u215_speech_data_w(data); break;
+		case 1: u215_speech_power_w(data); break;
+		case 2: u215_speech_control_w(data); break;
+		case 3: u215_sonar_echo_w(data); break;
+		}
+	}
+	// U214 CA2 can cut power, so let the other devices sample the byte first.
+	if (BIT(addr, 5))
+	{
+		switch (addr & 3)
+		{
+		case 0: u214_port_a_w(data); break;
+		case 1: u214_port_b_w(data); break;
+		case 2: u214_control_a_w(data); break;
+		case 3: u214_control_b_w(data); break;
+		}
+	}
+}
+
+u8 herojr_state::rtc_r()
+{
+	const u8 address = m_rtc->get_address();
+	const u8 data = m_rtc->data_r();
+	// Erased-NVRAM guard for the ROM's VRT cold/warm decision only.
+	// Register A reads pass through honestly — machine_reset's direct
+	// writes keep it valid, and the device models the real update
+	// cycle, so UIP (bit 7) asserts for 244+1984 us before each 1 Hz
+	// update exactly as the firmware's documented wait expects (G1J-09;
+	// the old unconditional UIP mask is gone).
+	if (address == 0x0d && data == 0xff)
+		return 0x00;
+	return data;
 }
 
 void herojr_state::rtc_w(offs_t offset, u8 data)
@@ -1107,7 +1161,10 @@ void herojr_state::rtc_w(offs_t offset, u8 data)
 	if (BIT(offset, 0))
 		m_rtc->data_w(data);
 	else
+	{
 		m_rtc->address_w(data);
+		m_rtc_index = m_rtc->get_address();
+	}
 }
 
 u8 herojr_state::u214_port_a_r()
@@ -1411,7 +1468,7 @@ void herojr_state::apply_u214_port_b_lines(u8 previous_driven)
 // flag — the RTC SQW tick through U211D (spec §1.4) — visible regardless
 // of CRA bit 0 (that bit only gates the IRQA* line), so the firmware's
 // polled reads see pending ticks even with interrupts disabled. A CRA
-// read never clears the flag; only the $D820 port A data read does.
+// read never clears the flag; only a U214 port A data read does, at any alias.
 // (Previously this returned the raw SQW toggle LEVEL, which — with the
 // level-held IRQ — produced the measured 1927.7/s burst service instead
 // of the hardware's one-per-period 256/s; spec §3.1.)
@@ -1498,7 +1555,7 @@ void herojr_state::update_irq_line()
 // The 6821 IRQA1 flag latches on the CA1 transition selected by CRA
 // bit 1 (every CRA value the v1.6 ROM writes has bit 1 = 1: active RISING
 // CA1 = falling SQW through the inverter) — one latched tick per SQW
-// period, cleared only by the $D820 port A data read (u214_port_a_r).
+// period, cleared only by a U214 port A data read (u214_port_a_r).
 // This replaces the deleted hand 1024 Hz toggle timer whose level-held
 // IRQ measured 1927.7 serviced ticks/s (spec §3.1, probe 2026-07-03).
 void herojr_state::rtc_sqw_w(int state)
@@ -1745,9 +1802,8 @@ u8 herojr_state::rs232_r(offs_t offset)
 	// A6, and A8-A10 are not wired to U216, so the ACIA answers every
 	// region address with A7 = 1 (A0 alone selects the register —
 	// $D882/$D883, $D980/$D981, $DF80/$DF81 are true mirrors) and
-	// nothing with A7 = 0: those addresses select no device here (reads
-	// return the bus constant, writes are ignored — the "absent select
-	// drives no device" convention). Concurrent PIA/RTC selects at
+	// nothing with A7 = 0. Above $D87F the model still omits PIA/RTC
+	// selects (A7 low reads return $00 and writes are ignored). Concurrent selects at
 	// A7 = 1 with A4/A5/A6 = 1 stay unmodeled bus conflicts; the v1.6
 	// ROM and the BASIC cart never generate one (rtc-spec §1.2 census).
 	if (!BIT(offset + 0x80, 7))
@@ -1920,7 +1976,7 @@ void herojr_state::clock_adc_bit()
 // (bridge/test stimulus, G1J-06 shape) anchored at INIT before and still
 // does — its 153.3-153.5 µs/in telemetry is unchanged. One echo per INIT
 // cycle (the one-shot timer re-arms only here). The latched echo flag
-// SURVIVES this edge: per the 6821 datasheet IRQB1 clears only on a $D841
+// SURVIVES this edge: per the 6821 datasheet IRQB1 clears only on a U215
 // Peripheral Register B read (u215_speech_power_r; sonar spec §3.2
 // item 3, implemented 2026-07-03) — a stale flag is discarded by the
 // reader's own $D841 read, exactly the ROM's $EFB6 pre-INIT protocol.
