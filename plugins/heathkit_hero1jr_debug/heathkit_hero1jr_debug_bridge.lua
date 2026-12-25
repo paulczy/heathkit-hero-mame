@@ -81,6 +81,7 @@ local keypad_base = 0xd104
 local keypad_end = 0xd106
 local server = nil
 local clients = {}
+local refused = {}
 local receive_buffers = {}
 local stops = { execution = {}, read = {}, write = {} }
 local by_index = { execution = {}, read = {}, write = {} }
@@ -843,13 +844,12 @@ local function drop_client(client)
     pending_reset_ack = nil
   end
   if pending_key_release and pending_key_release.claimed and pending_key_release.client == client then
-    -- Never leave the key stuck down for a vanished client.
-    local stuck = pending_key_release
     pending_key_release = nil
-    if apply_key_release then
-      apply_key_release(stuck.key)
-    end
   end
+  -- A deferred release is still held, as are presses with no release request.
+  -- apply_key_release clears each entry and deasserts the actual input.
+  for key in pairs(keypad_state) do apply_key_release(key) end
+  key_press_at = {}
   pcall(function() client:close() end)
   receive_buffers[client] = nil
   if drop_framing_state then
@@ -1041,7 +1041,7 @@ local function get_capabilities()
     systemDescription = system_description(),
     sessionToken = os.getenv("HEATHKIT_HERO_SESSION_TOKEN"),
     engineBuild = emu.hero_engine_build and emu.hero_engine_build(),
-    pluginBuild = "hero-bridge-range1",
+    pluginBuild = "hero-bridge-attach1-r1",
     stopSequence = stop_sequence,
     inspectMaxBytes = inspect_limit,
     protocolVersion = 1,
@@ -3051,6 +3051,14 @@ local function poll(repeated)
   if server then
     while true do
       local client = server:accept()
+      -- Check for EOF after accept, before deciding who owns the bridge.
+      -- Drain complete requests first. A broadcast can remove this exact peer.
+      local owner = clients[1]
+      if owner then
+        local connected, received = poll_client(owner)
+        if received or not connected then idle = false end
+        if not connected then drop_client(owner) end
+      end
       if not client then
         break
       end
@@ -3059,15 +3067,18 @@ local function poll(repeated)
       client:settimeout(1e-7)
       idle = false
       if #clients >= 1 then
-        -- G0-04 single-client bridge: the second concurrent client is
-        -- actively refused — an explicit error line, then a deliberate
-        -- close — while the first client stays served.
-        send_response(client, {
+        -- Closing with an unread request can reset the connection on Windows.
+        -- Send the refusal and FIN together, then discard input until peer EOF.
+        if send_response(client, {
           id = json_null,
           ok = false,
           error = "bridge already has an active client; the HERO bridge is single-client"
-        })
-        pcall(function() client:close() end)
+        }) then
+          client:shutdown("send")
+          refused[client] = socket_core.gettime() + SEND_DRAIN_DEADLINE_SECONDS
+        else
+          client:close()
+        end
       elseif not reset_history() then
         pcall(function() client:close() end) -- never expose a previous session's history
       else
@@ -3081,14 +3092,13 @@ local function poll(repeated)
     end
   end
 
-  -- Reap by identity, never by captured index: a mid-handler broadcast can
-  -- remove entries from `clients` while this loop runs, so a stale index
-  -- would close an innocent client.
-  for _, client in ipairs({ table.unpack(clients) }) do
-    local connected, received = poll_client(client)
-    if received or not connected then idle = false end
-    if not connected then
-      drop_client(client)
+  -- One nonblocking read per refused socket per pump, even while stopped.
+  -- The bound only reclaims abandoned refusals. They can never issue commands.
+  for peer, deadline in pairs(refused) do
+    local _, err = peer:receive(8192)
+    if (err and err ~= "timeout") or socket_core.gettime() >= deadline then
+      refused[peer] = nil
+      peer:close()
     end
   end
 
@@ -3147,6 +3157,8 @@ function bridge.start()
       client:close()
     end
     clients = {}
+    for peer in pairs(refused) do peer:close() end
+    refused = {}
     receive_buffers = {}
     oversized_discard = {}
     if server then
